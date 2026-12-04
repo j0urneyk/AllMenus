@@ -46,6 +46,7 @@ final class ShelfController: NSObject {
 
     private var outsideMonitor: Any?
     private var rightMonitor: Any?
+    private var hoverMonitors: [Any] = []
     private var exitTimer: Timer?
     private var outsideSince: Date?
     private var openedByHover = false
@@ -87,6 +88,7 @@ final class ShelfController: NSObject {
         window.hasShadow = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         window.keyHandler = { [weak self] in self?.handleKey($0) ?? false }
+        window.acceptsMouseMovedEvents = true
 
         root.wantsLayer = true
         root.layer?.masksToBounds = false
@@ -562,9 +564,11 @@ final class ShelfController: NSObject {
         }
     }
 
-    /// A tile's rect on screen, from the frame SwiftUI last reported (top-left origin in the hosting view).
+    /// A tile's rect on screen, from the frame SwiftUI last reported in the content's own space (top-left origin
+    /// in the hosting view). Not from SwiftUI's global space: those frames can be left over from the window's
+    /// size at launch (prewarm), off by hundreds of points.
     private func tileScreenRect(_ item: MenuExtra) -> NSRect? {
-        guard let f = model.tileFrames[item.id], f.width > 0 else { return nil }
+        guard let f = model.itemFrames[item.id], f.width > 0 else { return nil }
         let wf = window.frame
         return NSRect(x: wf.minX + host.frame.minX + f.minX, y: wf.maxY - (host.frame.minY + f.maxY), width: f.width, height: f.height)
     }
@@ -648,9 +652,39 @@ final class ShelfController: NSObject {
 
     var itemFramesForTest: [String: CGRect] { model.itemFrames }
     var flatForTest: [MenuExtra] { model.flat }
+    /// An item's icon (list) or tile (grid) on screen, AppKit coordinates, from the frame in the content's own space.
+    func tileScreenRectForTest(_ id: String) -> NSRect? { model.items.first { $0.id == id }.flatMap(tileScreenRect) }
+    var geometryForTest: String {
+        "window \(window.frame) host \(host.frame)\n" + model.flat.prefix(4).map { "     \($0.shortName): \(model.itemFrames[$0.id] ?? CGRect.zero)" }.joined(separator: "\n")
+    }
+
+    /// The selection follows the pointer from the raw mouse-moved stream, hit-tested against the recorded item frames,
+    /// rather than from SwiftUI's hover callbacks: those come from tracking areas, which the window server serves
+    /// unreliably to a window of an app that isn't active (the shelf never activates All Menus) — some arrive late,
+    /// some never (measured with --hover-bench, also with plain AppKit tracking areas). A late "entered" also moved the
+    /// highlight back to a row the pointer had already left.
+    private func pointerMoved() {
+        guard model.open, !closing, model.actionsFor == nil else { return }
+        let m = NSEvent.mouseLocation, wf = window.frame
+        let p = CGPoint(x: m.x - wf.minX - host.frame.minX, y: (wf.maxY - m.y) - host.frame.minY)
+        if let id = hoverItem(at: p), id != model.selectedID { model.selectedID = id }
+    }
+
+    /// The item the pointer is over: on a list row itself (not beside it) or a tile, and one that can be picked.
+    func hoverItem(at p: CGPoint) -> String? {
+        guard let id = item(at: p), let f = model.itemFrames[id] else { return nil }
+        if Settings.shared.layout == .list, p.x < f.minX - 10 || p.x > f.minX + 410 || abs(p.y - f.midY) > 19 { return nil }
+        if let it = model.items.first(where: { $0.id == id }), model.isDimmed(it) || MenuBarSwitchState.shared.isPending(it) { return nil }
+        return id
+    }
 
     private func installMonitors() {
         removeMonitors()
+        // Pointer moves meant for other apps (the shelf doesn't activate All Menus) and for the shelf itself once it has the keyboard.
+        hoverMonitors = [
+            NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in self?.pointerMoved() },
+            NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] e in self?.pointerMoved(); return e },
+        ].compactMap { $0 }
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.close(animated: true)
         }
@@ -673,6 +707,7 @@ final class ShelfController: NSObject {
     private func removeMonitors() {
         if let m = outsideMonitor { NSEvent.removeMonitor(m); outsideMonitor = nil }
         if let m = rightMonitor { NSEvent.removeMonitor(m); rightMonitor = nil }
+        hoverMonitors.forEach(NSEvent.removeMonitor); hoverMonitors = []
         exitTimer?.invalidate(); exitTimer = nil
     }
 

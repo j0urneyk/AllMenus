@@ -78,6 +78,30 @@ MacBook display (120 Hz), 2026-11-18; ceiling of the method about 108–111 fps:
 
 Shadows, shelf content, window creation and the morph itself were ruled out first, one at a time (`AM_NOSHADOW`, `AM_NOCONTENT`, `AM_KEEPORDERED`, `AM_SIMPLEMORPH`). The cause was reading the menu bar items on the main thread; see [how-it-works.md](how-it-works.md).
 
+## Selection following the pointer: `--hover-bench`
+```bash
+open -n -W --env AM_DEMO=1 --stdout log.txt "All Menus.app" --args --hover-bench [floor|floor-tracking|floor-spring|list|grid]
+```
+Moves the real pointer over the open shelf on the MacBook display with synthetic mouse-moved events (no clicks; the pointer stays over the shelf and is put back at the end) and films the items with ScreenCaptureKit at up to 120 fps. Each frame is reduced to where the highlight is: the centroid of the pixels that turned toward the accent color since a frame with nothing selected. The script steps through the items one at a time and back, jumps over several, then glides across them at 150, 500 and 1500 pt/s like a trackpad (an event every 8 ms). It reports, from the pointer event: when the app changed its selection, the first frame where the highlight moved, halfway, at rest within 1 pt, overshoot, frames more than 1.5 refresh intervals apart while it moves, and how far behind the pointer the highlight runs during glides (the time shift that best lines the two up). A 2 ms timer on the main thread counts stalls. Hands off the mouse while it runs: a pointer moved by hand stops the run.
+
+`floor` moves a plain layer at once when the pointer enters a row: the shortest pointer-to-pixels path on this machine. `floor-tracking` does the same with AppKit tracking areas (what SwiftUI's hover uses), and `floor-spring` glides the layer with a Core Animation spring run by the render server.
+
+MacBook display (120 Hz), demo items, list layout, 2026-12-04:
+
+| | Before | After | Floor |
+|---|---|---|---|
+| Hovers the app never saw (16 steps) | 11 of 12¹ | 0 | tracking areas 12 of 13, pointer stream 0 |
+| Selection change → first frame that moved | 24 ms | 32 ms | 15 ms at once, 17 ms CA spring |
+| Pointer → halfway | 90 ms | 58 ms | 44 ms CA spring |
+| Pointer → at rest | 331 ms | 141 ms | 131 ms CA spring |
+| Behind the pointer while gliding (150 / 500 / 1500 pt/s) | 100–116 / 108–116 / 108–116 ms | 76 / 52–60 / 52 ms | 44 / 44–52 / 68 ms CA spring |
+| Main thread busy over 8 / 16 ms | 81 / 9 times | 2 / 0 | |
+| Frames late while moving | 10 % | 9 % | 13 % CA spring (the ceiling of the method) |
+
+¹ Without `AM_BENCH_POLL`. That variable makes the bench ask the window server which window is under the pointer after each jump, which makes it deliver tracking-area events more reliably; the before numbers below the first row were measured with it so they have enough steps.
+
+The first frame moves a little later than before: the old highlight cross-faded in at the new row, the new one slides there. Sampling the old version with `sample` showed the rows' text and icons being drawn on the CPU (`CGDrawingLayer`, `argb32_image`) on every frame of the highlight's animation; after the change that work is gone from the main thread.
+
 ## Korean input
 ```bash
 "$AM" --hangul-test

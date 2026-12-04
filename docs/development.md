@@ -44,7 +44,7 @@ This creates a self-signed **"All Menus Local Signing"** certificate (valid for 
 | `Sources/SettingsWindow.swift`, `Sources/Onboarding.swift`, `Sources/Permissions.swift` | Settings window, permission guide, permission helpers |
 | `Sources/L10n.swift` | `L()` for localized text |
 | `Sources/DemoContent.swift`, `Sources/DemoRecorder.swift` | Made-up items and the GIF recorder for documentation |
-| `Sources/SelfTest.swift`, `Sources/BuiltinSuite.swift`, `Sources/FrameMeter.swift` | Verification tools (see [testing.md](testing.md)) |
+| `Sources/SelfTest.swift`, `Sources/BuiltinSuite.swift`, `Sources/FrameMeter.swift`, `Sources/HoverBench.swift` | Verification tools (see [testing.md](testing.md)) |
 | `Tests/fixture.swift` | Test app that adds status items of known shape, or overfills the menu bar |
 | `Tools/` | Icon generator, translations, localization checker, signing-certificate script |
 

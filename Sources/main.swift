@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var subs = Set<AnyCancellable>()
     var suite: BuiltinSuite?
     var recorder: DemoRecorder?
+    var bench: HoverBench?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let args = CommandLine.arguments
@@ -38,6 +39,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             SettingsWindow.shared.show(pane: pane)
         }
         if args.contains("--show") { shelf.show(byHover: false) }
+        if let i = args.firstIndex(of: "--hover-bench") {
+            // Judge for how the selection follows the pointer (moves the pointer over the shelf; no clicks).
+            let only = i + 1 < args.count && !args[i + 1].hasPrefix("-") ? args[i + 1] : nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                guard let b = HoverBench(shelf: shelf, only: only) else { print("RESULT FAIL: no built-in display"); exit(1) }
+                bench = b
+                b.run()
+            }
+        }
         if let i = args.firstIndex(where: { $0 == "--flytest" || $0 == "--clickthrough" }), i + 1 < args.count {
             // Judge for the fly-to path: open the shelf (hover mode, keyboard untouched), screenshot it,
             // then either pick an item (screenshot the flight, time until the real menu shows) or click
@@ -64,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let before = MenuExtras.popupWindowIDs()
                     let t0 = Date()
                     if args[i] == "--flytest" {
-                        log("tile frame tracked: \(self.shelf.model.tileFrames[item.id] != nil)")
+                        log("tile frame tracked: \(self.shelf.model.itemFrames[item.id] != nil)")
                         self.shelf.pickForTest(item)
                         // Route judge: sample the flying icon every 15 ms; count samples inside any notch.
                         var samples = 0, inNotch = 0, maxY = -CGFloat.infinity

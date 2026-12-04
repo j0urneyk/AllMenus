@@ -1,5 +1,15 @@
 import SwiftUI
 
+/// Which item is selected, and where every item is: the only state the selection highlight reads.
+/// Kept apart from ShelfModel so that moving the pointer over the shelf re-renders the highlight
+/// (and the footer line naming the item) instead of the whole shelf.
+final class ShelfSelection: ObservableObject {
+    @Published var id: String?
+    /// Each item's frame in the shelf content's own space (top-left origin): the icon column of a list
+    /// row, or a whole tile. Also where action cards go and right-clicks land.
+    @Published var frames: [String: CGRect] = [:]
+}
+
 /// State shared between the shelf window (AppKit) and its SwiftUI content.
 final class ShelfModel: ObservableObject {
     @Published var items: [MenuExtra] = []
@@ -10,7 +20,11 @@ final class ShelfModel: ObservableObject {
     /// as its final) never hide the right result.
     var keys: [String] = [] { didSet { query = Hangul.compose(keys) } }
     var searchKey: String { keys.joined() }
-    @Published var selectedID: String?
+    let selection = ShelfSelection()
+    var selectedID: String? {
+        get { selection.id }
+        set { if selection.id != newValue { selection.id = newValue } }
+    }
     @Published var open = false
     @Published var iconsVersion = 0
     /// Icon images frozen when the shelf opens: a capture landing mid-session must not change tile
@@ -49,11 +63,13 @@ final class ShelfModel: ObservableObject {
     /// The item whose action card is open (right-click on it).
     @Published var actionsFor: String?
     var onAction: ((MenuExtra, ItemAction) -> Void)?
-    /// Last known frame of each tile in the hosting view (SwiftUI global space, top-left origin).
-    /// Plain storage, not published: it only feeds the fly-to animation.
-    var tileFrames: [String: CGRect] = [:]
-    /// The same in the shelf content's own coordinates (top-left origin): where action cards go, and right-clicks land.
-    var itemFrames: [String: CGRect] = [:]
+    /// Each item's frame in the shelf content's own coordinates (top-left origin): where action cards go,
+    /// right-clicks land, and flights start.
+    var itemFrames: [String: CGRect] { selection.frames }
+    /// Records an item's frames (only real changes are published).
+    func setFrame(_ id: String, _ f: CGRect) {
+        if selection.frames[id] != f { selection.frames[id] = f }
+    }
 
     struct Section: Identifiable {
         let id: String
@@ -282,11 +298,10 @@ struct ShelfContent: View {
     @ObservedObject var model: ShelfModel
     @ObservedObject var settings: Settings
     @ObservedObject private var switching = MenuBarSwitchState.shared
-    @Namespace private var selection
 
     /// Center-out cascade: tiles nearest the notch (horizontal middle, top row) appear first.
     private func revealDelay(_ item: MenuExtra, index: Int) -> Double {
-        guard let f = model.tileFrames[item.id], model.contentSize.width > 0 else { return min(0.3, 0.02 * Double(index)) }
+        guard let f = model.itemFrames[item.id], model.contentSize.width > 0 else { return min(0.3, 0.02 * Double(index)) }
         let dx = abs(f.midX - model.contentSize.width / 2) / 46
         let row = Double(Int(max(f.minY - 60, 0) / 46))
         return min(0.3, 0.035 + 0.022 * Double(dx) + 0.045 * row)
@@ -322,16 +337,13 @@ struct ShelfContent: View {
                         VStack(spacing: 2) {
                             ForEach(s.items) { item in
                                 ListRow(model: model,
-                                        selectionNS: selection,
                                         revealed: model.revealed,
                                         revealDelay: min(0.3, 0.03 + 0.022 * Double(model.flat.firstIndex { $0.id == item.id } ?? 0)),
                                         item: item,
                                         icon: icon(item),
-                                        selected: model.selectedID == item.id,
                                         pinned: settings.pinnedKeys.contains(item.cacheKey),
                                         forceMono: settings.iconStyle == .monochrome,
-                                        onPick: { model.onPick?(item) },
-                                        onHover: { inside in if inside { model.selectedID = item.id } })
+                                        onPick: { model.onPick?(item) })
                                 .modifier(Switching(on: switching.isPending(item)))
                                 .transition(.opacity)
                             }
@@ -343,17 +355,14 @@ struct ShelfContent: View {
                     FlowLayout(spacing: 6, maxWidth: 520) {
                         ForEach(Array(s.items.enumerated()), id: \.element.id) { index, item in
                             TileView(model: model,
-                                     selectionNS: selection,
                                      dimmed: model.isDimmed(item),
                                      revealed: model.revealed,
                                      revealDelay: revealDelay(item, index: index),
                                      item: item,
                                      icon: icon(item),
-                                     selected: model.selectedID == item.id,
                                      showLabel: settings.showLabels,
                                      forceMono: settings.iconStyle == .monochrome,
-                                     onPick: { model.onPick?(item) },
-                                     onHover: { inside in if inside { model.selectedID = item.id } })
+                                     onPick: { model.onPick?(item) })
                             .modifier(Switching(on: switching.isPending(item)))
                         }
                     }
@@ -371,11 +380,13 @@ struct ShelfContent: View {
         .frame(minWidth: 340, alignment: .leading)
         // While open, the content keeps the size it opened with (see ShelfModel.lockedSize).
         .frame(width: model.lockedSize?.width, height: model.lockedSize?.height, alignment: .top)
+        // The selection highlight: one shape behind the items that glides to the selected one.
+        .background(alignment: .topLeading) {
+            SelectionHighlight(selection: model.selection, list: settings.layout == .list, motion: settings.effectiveAnimation == .full)
+        }
         // The action card of a right-clicked item, over the content (it never changes the shelf's size).
         .coordinateSpace(name: "shelfContent")
         .overlay(alignment: .topLeading) { actionCard }
-        // The selection highlight is one shape that glides between tiles.
-        .animation(settings.effectiveAnimation == .full ? .spring(response: 0.3, dampingFraction: 0.8) : nil, value: model.selectedID)
     }
 
     @ViewBuilder
@@ -457,15 +468,8 @@ struct ShelfContent: View {
                     Text(p.on ? L("Showing %@ in the menu bar…", p.name) : L("Hiding %@ from the menu bar…", p.name))
                 }
                 .lineLimit(1)
-            } else if let s = model.selected {
-                Text(s.displayName + (s.notInBar ? L(" · not in the menu bar") : s.hiddenHere ? L(" · hidden in the menu bar") : ""))
-                    .lineLimit(1).truncationMode(.middle)
             } else {
-                let hidden = model.items.filter { $0.hiddenHere && !$0.notInBar }.count, off = model.items.filter(\.notInBar).count
-                Text(hidden > 0 && off > 0 ? L("%ld items · %ld hidden · %ld not in the menu bar", model.items.count, hidden, off)
-                     : hidden > 0 ? L("Hidden in the menu bar: %2$ld of %1$ld", model.items.count, hidden)
-                     : off > 0 ? L("%ld items · %ld not in the menu bar", model.items.count, off)
-                     : L("%ld items", model.items.count))
+                FooterStatus(model: model, selection: model.selection)
             }
             Spacer(minLength: 12)
             KeyHint(key: settings.layout == .list ? "↑↓" : "←→", label: L("Move"))
@@ -478,20 +482,76 @@ struct ShelfContent: View {
     }
 }
 
+/// The footer's left side: the selected item, or what the shelf holds. Watches the selection on its own,
+/// so hovering re-renders this line and not the whole shelf.
+private struct FooterStatus: View {
+    let model: ShelfModel
+    @ObservedObject var selection: ShelfSelection
+
+    var body: some View {
+        if let s = model.selected {
+            Text(s.displayName + (s.notInBar ? L(" · not in the menu bar") : s.hiddenHere ? L(" · hidden in the menu bar") : ""))
+                .lineLimit(1).truncationMode(.middle)
+        } else {
+            let hidden = model.items.filter { $0.hiddenHere && !$0.notInBar }.count, off = model.items.filter(\.notInBar).count
+            Text(hidden > 0 && off > 0 ? L("%ld items · %ld hidden · %ld not in the menu bar", model.items.count, hidden, off)
+                 : hidden > 0 ? L("Hidden in the menu bar: %2$ld of %1$ld", model.items.count, hidden)
+                 : off > 0 ? L("%ld items · %ld not in the menu bar", model.items.count, off)
+                 : L("%ld items", model.items.count))
+        }
+    }
+}
+
+/// The selection highlight: a single shape behind the items that moves to the selected one.
+/// Only its position animates; the items themselves are never redrawn for it.
+struct SelectionHighlight: View {
+    @ObservedObject var selection: ShelfSelection
+    let list: Bool
+    let motion: Bool
+    /// Appearing after having been hidden is a fade in place, not a slide from elsewhere.
+    @State private var shown = false
+
+    /// The highlighted area of an item: list frames hold the icon column of a 420 × 38 row that starts 10 pt to its left.
+    private func area(_ f: CGRect) -> CGRect {
+        list ? CGRect(x: f.minX - 10, y: f.midY - 19, width: 420, height: 38) : f
+    }
+
+    /// Quick and without bounce, so it reads as attached to the pointer: a stiff, nearly critically damped
+    /// spring (response 0.14 s) that leaves already moving, so the first frames after a hover show motion.
+    /// Interpolating springs add up when retargeted, so a pointer sweeping across rows gets one smooth glide.
+    /// (Compared with --hover-bench against 0.16 s and 0.12 s springs without the push; see docs/testing.md.)
+    static let glide: Animation = {
+        let w = 2 * Double.pi / 0.14
+        return .interpolatingSpring(mass: 1, stiffness: w * w, damping: 2 * 0.9 * w, initialVelocity: 8)
+    }()
+
+    var body: some View {
+        let r = selection.id.flatMap { selection.frames[$0] }.map(area)
+        let radius: CGFloat = list ? 10 : 12
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(Color.accentColor.opacity(0.3))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5))
+            .frame(width: r?.width ?? 0, height: r?.height ?? 0)
+            .offset(x: r?.minX ?? 0, y: r?.minY ?? 0)
+            .opacity(r == nil ? 0 : 1)
+            .animation(motion && shown && r != nil ? Self.glide : nil, value: r)
+            .allowsHitTesting(false)
+            .onChange(of: r == nil) { _, hidden in shown = !hidden }
+            .onAppear { shown = r != nil }
+    }
+}
+
 /// One row of the list layout: icon, name, owning app, hidden/pinned badges.
 struct ListRow: View {
     let model: ShelfModel
-    let selectionNS: Namespace.ID
     let revealed: Bool
     let revealDelay: Double
     let item: MenuExtra
     let icon: IconImage?
-    let selected: Bool
     let pinned: Bool
     let forceMono: Bool
     let onPick: () -> Void
-    let onHover: (Bool) -> Void
-    @State private var hover = false
     private var motion: Bool { Settings.shared.effectiveAnimation == .full }
 
     private var secondary: String {
@@ -515,8 +575,8 @@ struct ListRow: View {
                 .frame(width: 34)
                 .background(GeometryReader { g in
                     Color.clear
-                        .onAppear { model.tileFrames[item.id] = g.frame(in: .global); model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
-                        .onChange(of: g.frame(in: .global)) { _, f in model.tileFrames[item.id] = f; model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
+                        .onAppear { model.setFrame(item.id, g.frame(in: .named("shelfContent"))) }
+                        .onChange(of: g.frame(in: .named("shelfContent"))) { _, f in model.setFrame(item.id, f) }
                 })
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.shortName).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
@@ -540,23 +600,11 @@ struct ListRow: View {
         }
         .padding(.horizontal, 10)
         .frame(width: 420, height: 38)
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(hover ? 0.1 : 0))
-                if selected {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.3))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5))
-                        .matchedGeometryEffect(id: "selection", in: selectionNS)
-                }
-            }
-        }
+        // No hover tint of its own: the selection highlight follows the pointer (two highlights would chase each other).
         .contentShape(RoundedRectangle(cornerRadius: 10))
         .opacity(revealed ? 1 : 0)
         .offset(y: revealed ? 0 : -8)
         .animation(revealed && motion ? .spring(response: 0.38, dampingFraction: 0.78).delay(revealDelay) : nil, value: revealed)
-        .onHover { hover = $0; onHover($0) }
         .onTapGesture(perform: onPick)
         .help(item.displayName)
     }
@@ -592,17 +640,14 @@ struct KeyHint: View {
 
 struct TileView: View {
     let model: ShelfModel
-    let selectionNS: Namespace.ID
     let dimmed: Bool
     let revealed: Bool
     let revealDelay: Double
     let item: MenuExtra
     let icon: IconImage?
-    let selected: Bool
     let showLabel: Bool
     let forceMono: Bool
     let onPick: () -> Void
-    let onHover: (Bool) -> Void
     @State private var hover = false
     private var motion: Bool { Settings.shared.effectiveAnimation == .full }
 
@@ -620,18 +665,8 @@ struct TileView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, showLabel ? 8 : 9)
         .frame(minWidth: 42, minHeight: 38)
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(hover ? 0.14 : 0.06))
-                if selected {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.3))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5))
-                        .matchedGeometryEffect(id: "selection", in: selectionNS)
-                }
-            }
-        }
+        // The tile's resting plate; the selection highlight (behind it) shows where the pointer is.
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.06)))
         .overlay(alignment: .topTrailing) {
             if item.hiddenHere {
                 Circle().fill(item.notInBar ? Color.gray : Color.orange).frame(width: 6, height: 6).padding(5)
@@ -649,14 +684,14 @@ struct TileView: View {
         .offset(y: revealed ? 0 : -10)
         .animation(revealed && motion ? .spring(response: 0.42, dampingFraction: 0.72).delay(revealDelay) : nil, value: revealed)
         .animation(motion ? .spring(response: 0.22, dampingFraction: 0.65) : nil, value: hover)
-        .animation(motion ? .easeOut(duration: 0.12) : nil, value: selected)
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .background(GeometryReader { g in
             Color.clear
-                .onAppear { model.tileFrames[item.id] = g.frame(in: .global); model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
-                .onChange(of: g.frame(in: .global)) { _, f in model.tileFrames[item.id] = f; model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
+                .onAppear { model.setFrame(item.id, g.frame(in: .named("shelfContent"))) }
+                .onChange(of: g.frame(in: .named("shelfContent"))) { _, f in model.setFrame(item.id, f) }
         })
-        .onHover { hover = $0; onHover($0) }
+        // Only the tile's little pop; which item is selected follows the pointer in ShelfController.pointerMoved.
+        .onHover { hover = $0 }
         .onTapGesture(perform: onPick)
         .help(item.displayName)
     }

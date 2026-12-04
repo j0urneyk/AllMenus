@@ -37,7 +37,9 @@ The shelf shows the icons as they look in the menu bar, separated from the menu 
 - **Two stages:** the notch first drops down while still narrow (about 0.1 s), then widens with a slight overshoot (about 0.45 s in total). Closing runs in reverse in 0.3 s. These are `CAKeyframeAnimation`s on the path (and its shadow), drawn by the render server at the display's refresh rate.
 - The content sits in a view masked by the same animated outline, so while the body grows out of the notch the content only shows inside it.
 - The window is first committed at the closed, notch-sized (invisible) state; the morph starts on the next frame, so the first-frame cost of showing a window is paid before anything moves. At launch the shelf is drawn once, invisibly, for the same reason.
-- Tiles cascade in from the notch (center and top row first), and the selection highlight is a single shape that glides between tiles (`matchedGeometryEffect`).
+- Tiles cascade in from the notch (center and top row first).
+- The selection highlight is one shape behind the items that only changes position, with a stiff spring (response 0.14 s, no bounce) that leaves already moving. The selected item and the item frames live in their own small observable object, so moving the pointer re-renders the highlight and the footer line, not the shelf. Before, every hover re-rendered the whole shelf and redrew the rows' text and icons on the CPU on every animation frame.
+- Which item is selected follows the pointer from the raw mouse-moved stream (global and local event monitors), hit-tested against the recorded item frames. SwiftUI's hover callbacks come from tracking areas, and the window server serves those unreliably to a window of an app that isn't active, which the shelf never makes All Menus: some arrive late, some never.
 - The **Simple** animation mode is a 0.16 s fade; **Off** is instant. macOS "Reduce motion" turns Full into Simple.
 
 ### Size
