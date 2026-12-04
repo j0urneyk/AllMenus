@@ -33,6 +33,7 @@ final class DemoRecorder: NSObject, SCStreamOutput {
         shelf.keepOpenForTest()
         let windowID = CGWindowID(shelf.windowNumber)
         let size = shelf.windowFrame.size
+        let notch = NotchTrigger.notchRect(on: screen)?.size ?? CGSize(width: 185, height: 32)   // here, not in the task: NSScreen stays on the main thread
         Task {
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
                   let win = content.windows.first(where: { $0.windowID == windowID }) else { print("shelf window not found"); exit(1) }
@@ -47,7 +48,6 @@ final class DemoRecorder: NSObject, SCStreamOutput {
             try? s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try? await s.startCapture()
             stream = s
-            let notch = await MainActor.run { NotchTrigger.notchRect(on: screen)?.size ?? CGSize(width: 185, height: 32) }
             await MainActor.run { self.script(size: size, notch: notch) }
         }
     }

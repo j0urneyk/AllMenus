@@ -53,7 +53,7 @@ final class IconCache {
     static var canCapture: Bool { Permissions.screenCapture }
 
     /// Captures every item that is drawn somewhere right now; calls back on main when done.
-    func refresh(_ items: [MenuExtra], done: @escaping () -> Void) {
+    func refresh(_ items: [MenuExtra], done: @escaping @Sendable () -> Void) {
         guard IconCache.canCapture else { done(); return }
         let wanted = items.compactMap { i in i.captureRect.map { (i.cacheKey, $0, i.captureDimmed) } }
         guard !wanted.isEmpty else { done(); return }
@@ -95,9 +95,10 @@ final class IconCache {
 
     /// Blocking variant for command-line tools.
     func refreshSync(_ items: [MenuExtra]) {
-        var finished = false
-        refresh(items) { finished = true }
-        while !finished { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        final class Flag: @unchecked Sendable { var done = false }   // set and read on the main thread only
+        let flag = Flag()
+        refresh(items) { flag.done = true }
+        while !flag.done { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
     }
 
     /// Stand-in when no real capture exists yet.

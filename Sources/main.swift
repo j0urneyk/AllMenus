@@ -274,6 +274,11 @@ if let i = args.firstIndex(of: "--render-ui"), i + 1 < args.count {
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(out)/\(name).png"))
     }
+    // AM_RENDER_PENDING=<app name>: draws everything as if that app were being hidden from the menu bar.
+    if let name = ProcessInfo.processInfo.environment["AM_RENDER_PENDING"], let it = MenuExtras.enumerate().first(where: { $0.appName == name }) {
+        _ = MenuBarSwitchState.shared.begin(it, on: false)
+        print("second request while one is under way accepted:", MenuBarSwitchState.shared.begin(it, on: true))
+    }
     let nav = SettingsNav()
     for pane in SettingsPane.allCases {
         nav.pane = pane
@@ -292,10 +297,218 @@ if let i = args.firstIndex(of: "--render-ui"), i + 1 < args.count {
         m.contentSize = NSHostingView(rootView: ShelfContent(model: m, settings: Settings.shared).fixedSize().modifier(DarkIf(on: true))).fittingSize
         let size = CGSize(width: m.contentSize.width + 80, height: m.contentSize.height + 30)
         render(ZStack(alignment: .top) { Color(white: 0.93); ShelfRoot(model: m, settings: Settings.shared) }, size, "shelf_\(layout.rawValue)")
+        // AM_RENDER_ACTIONS=<app name>: the same with that item's action card open (tile positions come from the first pass).
+        if let name = ProcessInfo.processInfo.environment["AM_RENDER_ACTIONS"], let it = m.items.first(where: { $0.appName == name }) {
+            m.actionsFor = it.id
+            render(ZStack(alignment: .top) { Color(white: 0.93); ShelfRoot(model: m, settings: Settings.shared) }, size, "shelf_\(layout.rawValue)_actions")
+        }
         Settings.shared.layout = saved
     }
     print("rendered to \(out) in", Bundle.main.preferredLocalizations.first ?? "?")
     exit(0)
+}
+if args.contains("--right-click-test") {
+    // Opens the shelf (never touching the pointer) and asks, for each item, which item a right-click at points on its
+    // row or tile would hit: the icon, the name, the far side, just above and below. Each must be that item.
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let shelf = ShelfController()
+    var failed = 0, total = 0
+    DispatchQueue.main.async {
+        shelf.show(byHover: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            let frames = shelf.itemFramesForTest
+            print("layout \(Settings.shared.layout.rawValue), \(shelf.flatForTest.count) items, \(frames.count) frames")
+            for it in shelf.flatForTest {
+                guard let f = frames[it.id] else { print("no frame:", it.displayName); failed += 1; continue }
+                let pts: [(String, CGPoint)] = Settings.shared.layout == .list
+                    ? [("icon", CGPoint(x: f.midX, y: f.midY)), ("name", CGPoint(x: f.maxX + 120, y: f.midY)), ("far right", CGPoint(x: f.maxX + 330, y: f.midY)),
+                       ("above", CGPoint(x: f.maxX + 120, y: f.midY - 14)), ("below", CGPoint(x: f.maxX + 120, y: f.midY + 14))]
+                    : [("middle", CGPoint(x: f.midX, y: f.midY)), ("top left corner", CGPoint(x: f.minX + 2, y: f.minY + 2)),
+                       ("right edge", CGPoint(x: f.maxX - 1, y: f.midY)), ("bottom edge", CGPoint(x: f.midX, y: f.maxY - 1)), ("gap to the left", CGPoint(x: f.minX - 2, y: f.midY))]
+                for (n, p) in pts {
+                    total += 1
+                    let got = shelf.item(at: p)
+                    if got != it.id { failed += 1; print("FAIL \(it.displayName) \(n): got \(got ?? "nothing")") }
+                }
+            }
+            print("\(total - failed)/\(total) points hit the right item")
+            print(failed == 0 ? "RESULT PASS" : "RESULT FAIL")
+            shelf.close(animated: false)
+            exit(failed == 0 ? 0 : 1)
+        }
+    }
+    app.run()
+}
+if args.contains("--quit-test") {
+    // With the test fixture running: quits it the way the action card does and checks it's gone. Test fixture only.
+    let app = NSApplication.shared
+    guard let item = MenuExtras.enumerate().first(where: { $0.appName == "fixture" }) else { print("the test fixture isn't running"); exit(1) }
+    let pid = item.pid, t0 = Date()
+    ShelfController.quitApp(item, display: nil) { quit in
+        let gone = !MenuExtras.enumerate().contains { $0.pid == pid }
+        print(String(format: "quit: %@ after %.1f s · its items gone from the list: %@", quit ? "yes" : "no", Date().timeIntervalSince(t0), gone ? "yes" : "no"))
+        print(quit && gone ? "RESULT PASS" : "RESULT FAIL")
+        exit(quit && gone ? 0 : 1)
+    }
+    app.run()
+}
+if args.contains("--switch-test") {
+    // With the test fixture running ("Tests/fixture icons <dir>"): hides its items through System Settings, checks they're
+    // gone from the menu bar and still known, shows them again, and checks that Settings ends as it was. Test app only.
+    _ = NSApplication.shared
+    func mine() -> [MenuExtra] { MenuExtras.enumerate().filter { $0.appName == "fixture" } }
+    func settingsOpen() -> Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.systempreferences").isEmpty }
+    guard let item = mine().first else { print("the test fixture isn't running"); exit(1) }
+    var failed = false
+    func check(_ ok: Bool, _ what: String) { failed = failed || !ok; print(ok ? "ok  " : "FAIL", what) }
+    let open0 = settingsOpen()
+    print("System Settings open before:", open0)
+    if item.notInBar {   // left hidden by an earlier run: show it first
+        let r0 = MenuBarSwitch.set(item, on: true)
+        check(r0 == .done, "was hidden; shown first: \(r0)")
+        sleep(1)
+    }
+    guard let item = mine().first else { print("lost the test items"); exit(1) }
+    check(!item.notInBar, "before: in the menu bar")
+    var t = Date(); let r1 = MenuBarSwitch.set(item, on: false)
+    check(r1 == .done, String(format: "hide: %@ in %.1f s", "\(r1)", Date().timeIntervalSince(t)))
+    sleep(1)
+    let off = mine()
+    check(!off.isEmpty && off.allSatisfy(\.notInBar), "hidden: \(off.count) items, all not in the menu bar")
+    check(settingsOpen() == open0, "System Settings as before: open \(settingsOpen())")
+    check(MenuBarSwitch.set(off[0], on: false) == .already, "hiding again: already")
+    t = Date(); let r2 = MenuBarSwitch.set(off[0], on: true)
+    check(r2 == .done, String(format: "show: %@ in %.1f s", "\(r2)", Date().timeIntervalSince(t)))
+    sleep(1)
+    let on = mine()
+    check(!on.isEmpty && on.allSatisfy { !$0.notInBar }, "shown again: \(on.count) items in the menu bar")
+    check(settingsOpen() == open0, "System Settings as before: open \(settingsOpen())")
+    print(failed ? "RESULT FAIL" : "RESULT PASS")
+    exit(failed ? 1 : 0)
+}
+if let i = args.firstIndex(of: "--hide-probe"), i + 1 < args.count {
+    // For the test app with this bundle identifier: every menu bar item Accessibility knows (also ones switched off in
+    // System Settings, which the shelf's list leaves out), and whether a press opens something of that app.
+    let id = args[i + 1]
+    guard id.hasPrefix("local.allmenus."), let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first else { print("test app not running"); exit(1) }
+    func attr(_ e: AXUIElement, _ a: String) -> CFTypeRef? { var v: CFTypeRef?; AXUIElementCopyAttributeValue(e, a as CFString, &v); return v }
+    let el = AXUIElementCreateApplication(app.processIdentifier)
+    guard let bar = attr(el, "AXExtrasMenuBar") else { print("no menu bar items at all"); exit(1) }
+    func popups() -> Set<CGWindowID> { MenuExtras.popupWindowIDs(of: [app.processIdentifier]) }
+    for k in attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+        var p = CGPoint.zero, sz = CGSize.zero
+        if let v = attr(k, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
+        if let v = attr(k, kAXSizeAttribute) { AXValueGetValue(v as! AXValue, .cgSize, &sz) }
+        let name = attr(k, kAXDescriptionAttribute) as? String ?? attr(k, kAXTitleAttribute) as? String ?? "?"
+        let before = popups()
+        let t0 = Date()
+        // A press blocks while the menu it opened is open: on a thread of its own.
+        final class Box: @unchecked Sendable { var r: AXError = .success }
+        let box = Box()
+        Thread.detachNewThread { box.r = AXUIElementPerformAction(k, kAXPressAction as CFString) }
+        var opened = false
+        while Date().timeIntervalSince(t0) < 1.2 { if !popups().subtracting(before).isEmpty { opened = true; break }; usleep(30_000) }
+        print(String(format: "%@  position (%.0f, %.0f) size %.0fx%.0f enabled %@ · press: %d · opened: %@", name, p.x, p.y, sz.width, sz.height,
+                     "\(attr(k, kAXEnabledAttribute) as? Bool ?? false)", box.r.rawValue, opened ? "YES" : "no"))
+        if opened {
+            for m in attr(k, kAXChildrenAttribute) as? [AXUIElement] ?? [] { AXUIElementPerformAction(m, kAXCancelAction as CFString) }
+            for d in [true, false] { CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: d)?.postToPid(app.processIdentifier) }
+            usleep(500_000)
+        }
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--spacing-test"), i + 1 < args.count {
+    // Narrows the items of the test app with this bundle identifier, reopens it each time, measures its items' windows,
+    // and puts everything back. Uses settings of its own, and checks that no other app's value changes.
+    let id = args[i + 1], suite = "local.allmenus.spacing-test"
+    guard id.hasPrefix("local.allmenus.") else { print("only for the test app"); exit(1) }
+    _ = NSApplication.shared
+    UserDefaults.standard.removePersistentDomain(forName: suite)
+    let m = MenuBarSpacing(UserDefaults(suiteName: suite)!)
+    var failed = false
+    func check(_ ok: Bool, _ what: String) { failed = failed || !ok; print(ok ? "ok  " : "FAIL", what) }
+    func wait(_ s: Double, until ok: () -> Bool) { let e = Date().addingTimeInterval(s); while !ok(), Date() < e { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) } }
+    func app() -> MenuBarSpacing.App? { m.apps.first { $0.id == id } }
+    func look() { let old = app()?.running?.processIdentifier; m.refresh(); wait(1.5) { false }; _ = old }
+    func widths() -> [Int] {
+        let windows = MenuExtras.statusWindowsByDisplay().flatMap(\.windows)
+        return MenuExtras.enumerate().filter { $0.bundleID == id }.compactMap { e in
+            windows.first { $0.frame.minX - 1 <= e.frame.midX && e.frame.midX <= $0.frame.maxX + 1 && abs($0.frame.midY - e.frame.midY) < 20 }.map { Int($0.frame.width) }
+        }.sorted()
+    }
+    func reopen() -> Bool { var r: Bool?; m.reopen(app()!) { r = $0 }; wait(25) { r != nil }; look(); return r ?? false }
+    look()
+    guard app() != nil else { print("the test app has no items"); exit(1) }
+    let others = Dictionary(uniqueKeysWithValues: m.apps.filter { $0.id != id }.map { ($0.id, MenuBarSpacing.read($0.id)) })
+    let base = widths()
+    check(base.count == 2 && MenuBarSpacing.read(id) == nil && m.state(app()!) == .unchanged, "before: widths \(base), no value")
+    m.set(id, true)
+    check(MenuBarSpacing.read(id) == nil, "chosen, spacing still standard: nothing written")
+    m.level = .narrow
+    check(MenuBarSpacing.read(id) == 8 && m.state(app()!) == .waiting && widths() == base, "narrow: written, waiting, still \(widths())")
+    check(reopen() && widths() == base.map { $0 - 8 } && m.state(app()!) == .inUse, "reopened: \(widths()), in use")
+    m.level = .narrowest
+    check(MenuBarSpacing.read(id) == 2 && m.state(app()!) == .waiting, "narrowest: written, waiting")
+    check(reopen() && widths() == base.map { $0 - 14 } && m.state(app()!) == .inUse, "reopened: \(widths()), in use, \(m.gain) points gained")
+    let again = MenuBarSpacing(UserDefaults(suiteName: suite)!)
+    check(again.level == .narrowest && again.chosen == [id], "the choice survives a relaunch of All Menus")
+    m.restoreAll()
+    check(MenuBarSpacing.read(id) == nil && m.state(app()!) == .waitingForNormal, "restored: value gone, waiting")
+    check(reopen() && widths() == base && m.state(app()!) == .unchanged, "reopened: \(widths()), as before")
+    _ = MenuBarSpacing.write(id, 12)   // an app with a spacing of its own gets exactly that back
+    m.level = .narrow
+    m.set(id, true)
+    check(MenuBarSpacing.read(id) == 8, "an app with 12: now 8")
+    m.level = .narrowest
+    m.set(id, false)
+    check(MenuBarSpacing.read(id) == 12, "taken out: 12 again")
+    _ = MenuBarSpacing.write(id, nil)
+    check(MenuBarSpacing.read(id) == nil, "cleaned up")
+    check(others.allSatisfy { MenuBarSpacing.read($0.key) == $0.value }, "no other app's value changed (\(others.count) apps)")
+    UserDefaults.standard.removePersistentDomain(forName: suite)
+    app()?.running?.terminate()
+    print(failed ? "RESULT FAIL" : "RESULT PASS")
+    exit(failed ? 1 : 0)
+}
+if let i = args.firstIndex(of: "--language-test"), i + 1 < args.count {
+    // Switches the language while the same views stay on (no relaunch), as the Language setting does: checks the text
+    // and where the choice is stored, and saves a picture of each view. The stored choice is put back at the end.
+    _ = NSApplication.shared
+    let s = Settings.shared, before = s.language
+    let nav = SettingsNav()
+    let views: [(String, NSHostingView<AnyView>)] = [
+        ("general", NSHostingView(rootView: AnyView(SettingsView(nav: nav).frame(width: 720, height: 500)))),
+        ("guide", NSHostingView(rootView: AnyView(OnboardingRoot(done: {}).frame(width: 560, height: 480))))]
+    for (_, v) in views {
+        v.frame = NSRect(origin: .zero, size: v.fittingSize)
+        let w = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: v.frame.width, height: v.frame.height), styleMask: [.borderless], backing: .buffered, defer: false)
+        w.appearance = NSAppearance(named: .aqua)
+        w.contentView = v
+    }
+    let domain = Bundle.main.bundleIdentifier ?? ""
+    func stored() -> String? { (UserDefaults.standard.persistentDomain(forName: domain)?["AppleLanguages"] as? [String])?.first }
+    let macOS = (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleLanguages"] as? [String])?.first ?? "en"
+    var failed = false
+    for lang in [AppLanguage.english, .korean, .system, .english, .system] {
+        s.language = lang
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let code = lang == .system ? (macOS.hasPrefix("ko") ? "ko" : "en") : lang.rawValue
+        let text = L("General"), english = text == "General"
+        let ok = english == (code == "en") && stored() == (lang == .system ? nil : lang.rawValue) && Localization.chosen == lang
+        failed = failed || !ok
+        print(ok ? "ok  " : "FAIL", lang.rawValue, "→", text, "| stored:", stored() ?? "-")
+        for (name, v) in views {
+            v.layoutSubtreeIfNeeded()
+            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(args[i + 1])/\(name)_\(lang.rawValue).png"))
+        }
+    }
+    s.language = before
+    print(failed ? "RESULT FAIL" : "RESULT PASS")
+    exit(failed ? 1 : 0)
 }
 if let i = args.firstIndex(of: "--render-docs"), i + 1 < args.count {
     // Screenshots for the README/docs, made from demo items (never the machine's own apps) on a

@@ -14,7 +14,10 @@ On a MacBook with a notch, menu bar items that don't fit simply disappear. All M
 - **Grid or list,** original-color or monochrome icons, pinning, reordering and hiding items.
 - **Real icons:** with Screen Recording allowed, icons look exactly like they do in your menu bar.
 - **Smooth:** animations run at the display's refresh rate (up to 120 Hz), and can be simplified or turned off. macOS "Reduce motion" is respected.
-- **English and Korean,** following the macOS language.
+- **Right-click an item** for a card with what you can do with it: open it, hide it from the menu bar (or show it again), pin it to the front, or quit its app.
+- **Hide apps from the menu bar:** All Menus flips the app's switch in System Settings → Menu Bar for you (its window shows for a moment) and the shelf stays open, showing the progress; the app stays in the shelf, where it still opens. Items not in the menu bar get their own section.
+- **Room for more:** chosen apps' menu bar icons can be set closer together, so more of them fit next to the notch.
+- **English and Korean,** following the macOS language or set in the app.
 
 <p align="center">
   <img src="docs/images/shelf-grid.png" alt="Grid layout" width="48%">
@@ -46,6 +49,7 @@ If a permission is on in the list but All Menus doesn't see it (this happens aft
 | Open | Rest the pointer on the notch (0.1 s by default), click the notch, or press ⌃⌥M |
 | Pick an item | Click it, or move with the arrow keys and press ⏎ |
 | Search | Just type; esc clears the search, esc again closes |
+| Item actions | Right-click (or two-finger click) an item: open, hide from / show in the menu bar, pin, quit the app. esc or a click elsewhere closes the card |
 | Settings | ⚙︎ in the shelf, ⌘, , or open the app again |
 
 When opened by resting on the notch, the shelf closes once the pointer leaves it, and it doesn't take your keystrokes until the pointer is over it (click the search box to type).
@@ -53,10 +57,11 @@ When opened by resting on the notch, the shelf closes once the pointer leaves it
 ### Settings
 | Tab | What's there |
 |---|---|
-| General | Open at login, open by resting on / clicking the notch, delay, close when the pointer leaves, shelf position |
+| General | Language, open at login, open by resting on / clicking the notch, delay, close when the pointer leaves, shelf position |
 | Shortcut | Turn the shortcut on or off, record your own key combination |
 | Appearance | Grid or list, shelf style (Out of the Notch / Liquid Glass), icon color, names under icons, group hidden items, animation (Full / Simple / Off), icon flight, trackpad haptics |
-| Items | Drag to reorder, ★ to pin, hide items from the shelf |
+| Items | Drag to reorder, ★ to pin, hide or show an app in the menu bar (the eye button), hide items from the shelf |
+| Spacing | How close together the menu bar icons of chosen apps are, reopening those apps, putting all back |
 | Permissions | Status of both permissions, show the permission guide again |
 
 <p align="center">
@@ -65,6 +70,10 @@ When opened by resting on the notch, the shelf closes once the pointer leaves it
 </p>
 
 ## Limitations
+- Showing or hiding an app in the menu bar presses its switch in System Settings for you. If macOS changes that window, All Menus can't find the switch and leaves the pane open for you to change it.
+- Quitting an app from the shelf asks it to quit like its own Quit command; it may ask about unsaved work first.
+- An app switched off in the menu bar that reacts only to mouse clicks can't be clicked any more: All Menus opens the app again instead, which usually shows its popover.
+- The spacing of sandboxed apps (most App Store apps) and of macOS's own items can't be changed. Before removing All Menus, use Settings → Spacing → Restore All: the spacing is kept in each app's preferences.
 - Menus open at the item's real spot in the menu bar (near the notch for hidden items), because they are the apps' real menus.
 - A hidden item whose app reacts only to mouse clicks is opened by opening its app again, until it has been opened once while visible. That usually shows the same popover, but an app may show another window, or nothing.
 - An icon that has never been drawn on screen is shown with its app icon until it has been.

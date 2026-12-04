@@ -46,9 +46,14 @@ final class ShelfModel: ObservableObject {
 
     var onPick: ((MenuExtra) -> Void)?
     var onSettings: (() -> Void)?
+    /// The item whose action card is open (right-click on it).
+    @Published var actionsFor: String?
+    var onAction: ((MenuExtra, ItemAction) -> Void)?
     /// Last known frame of each tile in the hosting view (SwiftUI global space, top-left origin).
     /// Plain storage, not published: it only feeds the fly-to animation.
     var tileFrames: [String: CGRect] = [:]
+    /// The same in the shelf content's own coordinates (top-left origin): where action cards go, and right-clicks land.
+    var itemFrames: [String: CGRect] = [:]
 
     struct Section: Identifiable {
         let id: String
@@ -70,9 +75,11 @@ final class ShelfModel: ObservableObject {
         var out: [Section] = []
         if !pinned.isEmpty { out.append(Section(id: "pinned", title: L("Pinned"), items: pinned)) }
         if st.groupHidden {
-            let hidden = rest.filter(\.hiddenHere)
+            let hidden = rest.filter { $0.hiddenHere && !$0.notInBar }
+            let off = rest.filter(\.notInBar)
             rest = rest.filter { !$0.hiddenHere }
             if !hidden.isEmpty { out.append(Section(id: "hidden", title: L("Hidden in the menu bar"), items: hidden)) }
+            if !off.isEmpty { out.append(Section(id: "off", title: L("Not in the menu bar"), items: off)) }
         }
         if !rest.isEmpty { out.append(Section(id: "rest", title: out.isEmpty ? nil : L("Menu bar"), items: rest)) }
         return out
@@ -274,6 +281,7 @@ struct DarkIf: ViewModifier {
 struct ShelfContent: View {
     @ObservedObject var model: ShelfModel
     @ObservedObject var settings: Settings
+    @ObservedObject private var switching = MenuBarSwitchState.shared
     @Namespace private var selection
 
     /// Center-out cascade: tiles nearest the notch (horizontal middle, top row) appear first.
@@ -324,6 +332,7 @@ struct ShelfContent: View {
                                         forceMono: settings.iconStyle == .monochrome,
                                         onPick: { model.onPick?(item) },
                                         onHover: { inside in if inside { model.selectedID = item.id } })
+                                .modifier(Switching(on: switching.isPending(item)))
                                 .transition(.opacity)
                             }
                         }
@@ -345,6 +354,7 @@ struct ShelfContent: View {
                                      forceMono: settings.iconStyle == .monochrome,
                                      onPick: { model.onPick?(item) },
                                      onHover: { inside in if inside { model.selectedID = item.id } })
+                            .modifier(Switching(on: switching.isPending(item)))
                         }
                     }
                     }
@@ -361,8 +371,35 @@ struct ShelfContent: View {
         .frame(minWidth: 340, alignment: .leading)
         // While open, the content keeps the size it opened with (see ShelfModel.lockedSize).
         .frame(width: model.lockedSize?.width, height: model.lockedSize?.height, alignment: .top)
+        // The action card of a right-clicked item, over the content (it never changes the shelf's size).
+        .coordinateSpace(name: "shelfContent")
+        .overlay(alignment: .topLeading) { actionCard }
         // The selection highlight is one shape that glides between tiles.
         .animation(settings.effectiveAnimation == .full ? .spring(response: 0.3, dampingFraction: 0.8) : nil, value: model.selectedID)
+    }
+
+    @ViewBuilder
+    private var actionCard: some View {
+        if let id = model.actionsFor, let item = model.items.first(where: { $0.id == id }), let f = model.itemFrames[id] {
+            let size = model.lockedSize ?? model.contentSize
+            let card = ItemActionCard.size(for: item)
+            let x = min(max(f.minX, 10), max(10, size.width - card.width - 10))
+            let below = f.maxY + 6
+            let y = below + card.height <= size.height - 6 ? below : max(6, f.minY - card.height - 6)
+            ZStack(alignment: .topLeading) {
+                // A click anywhere else in the shelf only closes the card.
+                Color.black.opacity(0.001).contentShape(Rectangle())
+                    .onTapGesture { model.actionsFor = nil }
+                ItemActionCard(item: item, icon: icon(item), forceMono: settings.iconStyle == .monochrome,
+                               pinned: settings.pinnedKeys.contains(item.cacheKey)) { action in
+                    model.onAction?(item, action)
+                }
+                .frame(width: card.width)
+                .offset(x: x, y: y)
+                .transition(.scale(scale: 0.94, anchor: y >= below ? .top : .bottom).combined(with: .opacity))
+            }
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+        }
     }
 
     private func icon(_ item: MenuExtra) -> IconImage? {
@@ -414,12 +451,21 @@ struct ShelfContent: View {
                 // The list says it in the middle of the shelf; the grid keeps its tiles, so it says it here.
                 Text(settings.layout == .grid ? L("Nothing matches “%@”", model.query) : "")
                     .lineLimit(1).truncationMode(.middle)
+            } else if let p = switching.pending {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(p.on ? L("Showing %@ in the menu bar…", p.name) : L("Hiding %@ from the menu bar…", p.name))
+                }
+                .lineLimit(1)
             } else if let s = model.selected {
-                Text(s.displayName + (s.hiddenHere ? L(" · hidden in the menu bar") : ""))
+                Text(s.displayName + (s.notInBar ? L(" · not in the menu bar") : s.hiddenHere ? L(" · hidden in the menu bar") : ""))
                     .lineLimit(1).truncationMode(.middle)
             } else {
-                let hidden = model.items.filter(\.hiddenHere).count
-                Text(hidden > 0 ? L("Hidden in the menu bar: %2$ld of %1$ld", model.items.count, hidden) : L("%ld items", model.items.count))
+                let hidden = model.items.filter { $0.hiddenHere && !$0.notInBar }.count, off = model.items.filter(\.notInBar).count
+                Text(hidden > 0 && off > 0 ? L("%ld items · %ld hidden · %ld not in the menu bar", model.items.count, hidden, off)
+                     : hidden > 0 ? L("Hidden in the menu bar: %2$ld of %1$ld", model.items.count, hidden)
+                     : off > 0 ? L("%ld items · %ld not in the menu bar", model.items.count, off)
+                     : L("%ld items", model.items.count))
             }
             Spacer(minLength: 12)
             KeyHint(key: settings.layout == .list ? "↑↓" : "←→", label: L("Move"))
@@ -469,8 +515,8 @@ struct ListRow: View {
                 .frame(width: 34)
                 .background(GeometryReader { g in
                     Color.clear
-                        .onAppear { model.tileFrames[item.id] = g.frame(in: .global) }
-                        .onChange(of: g.frame(in: .global)) { _, f in model.tileFrames[item.id] = f }
+                        .onAppear { model.tileFrames[item.id] = g.frame(in: .global); model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
+                        .onChange(of: g.frame(in: .global)) { _, f in model.tileFrames[item.id] = f; model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
                 })
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.shortName).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
@@ -485,11 +531,11 @@ struct ListRow: View {
             }
             if pinned { Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(.yellow) }
             if item.hiddenHere {
-                Text(L("Hidden"))
+                Text(item.notInBar ? L("Not shown") : L("Hidden"))
                     .font(.system(size: 10, weight: .semibold))
                     .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Capsule().fill(Color.orange.opacity(0.2)))
-                    .foregroundStyle(.orange)
+                    .background(Capsule().fill((item.notInBar ? Color.gray : Color.orange).opacity(0.2)))
+                    .foregroundStyle(item.notInBar ? Color.secondary : Color.orange)
             }
         }
         .padding(.horizontal, 10)
@@ -588,7 +634,7 @@ struct TileView: View {
         }
         .overlay(alignment: .topTrailing) {
             if item.hiddenHere {
-                Circle().fill(Color.orange).frame(width: 6, height: 6).padding(5)
+                Circle().fill(item.notInBar ? Color.gray : Color.orange).frame(width: 6, height: 6).padding(5)
             }
         }
         .scaleEffect(hover && motion && !dimmed ? 1.07 : 1)
@@ -607,8 +653,8 @@ struct TileView: View {
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .background(GeometryReader { g in
             Color.clear
-                .onAppear { model.tileFrames[item.id] = g.frame(in: .global) }
-                .onChange(of: g.frame(in: .global)) { _, f in model.tileFrames[item.id] = f }
+                .onAppear { model.tileFrames[item.id] = g.frame(in: .global); model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
+                .onChange(of: g.frame(in: .global)) { _, f in model.tileFrames[item.id] = f; model.itemFrames[item.id] = g.frame(in: .named("shelfContent")) }
         })
         .onHover { hover = $0; onHover($0) }
         .onTapGesture(perform: onPick)
@@ -642,5 +688,122 @@ struct IconView: View {
         } else {
             Image(systemName: "app.dashed").font(.system(size: 16)).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// An item whose app is being shown or hidden in the menu bar: dimmed, a spinner on it, and not clickable until done.
+struct Switching: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        content
+            .opacity(on ? 0.45 : 1)
+            .overlay { if on { ProgressView().controlSize(.small) } }
+            .allowsHitTesting(!on)
+            .animation(.easeOut(duration: 0.15), value: on)
+    }
+}
+
+enum ItemAction { case open, hide, show, pin, quit }
+
+/// What a right-click on an item shows: a card in the shelf's own style with what can be done with that item.
+struct ItemActionCard: View {
+    let item: MenuExtra
+    let icon: IconImage?
+    let forceMono: Bool
+    let pinned: Bool
+    let onAction: (ItemAction) -> Void
+    @ObservedObject private var switching = MenuBarSwitchState.shared
+
+    static let rowHeight: CGFloat = 32
+    static func size(for item: MenuExtra) -> CGSize {
+        // Header, rows, and for apps the separate quit row under a divider.
+        CGSize(width: 248, height: 52 + rowHeight * CGFloat(item.isSystem ? 2 : 4) + (item.isSystem ? 14 : 27))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                IconView(icon: icon, forceMono: forceMono, maxWidth: 40).frame(width: 40)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.shortName).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    Text(status).font(.system(size: 10.5)).foregroundStyle(statusColor).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).frame(height: 52)
+            Divider().opacity(0.4).padding(.horizontal, 8)
+            VStack(spacing: 2) {
+                row(L("Open"), "arrow.up.forward.app") { onAction(.open) }
+                if !item.isSystem {
+                    if switching.isPending(item) {
+                        progressRow
+                    } else if item.notInBar {
+                        row(L("Show in the Menu Bar"), "eye", disabled: switching.pending != nil) { onAction(.show) }
+                    } else {
+                        row(L("Hide from the Menu Bar"), "eye.slash", disabled: switching.pending != nil) { onAction(.hide) }
+                    }
+                }
+                row(pinned ? L("Unpin") : L("Pin to front"), pinned ? "pin.slash" : "pin") { onAction(.pin) }
+                // Apart from the rest, and red when pointed at: it ends the app, not just its menu bar item.
+                if !item.isSystem {
+                    Divider().opacity(0.4).padding(.horizontal, 2).padding(.vertical, 4)
+                    ActionRow(title: L("Quit %@", item.appName), symbol: "xmark.circle", disabled: switching.isPending(item),
+                              tint: .red) { onAction(.quit) }
+                }
+            }
+            .padding(6)
+        }
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(white: 0.13)))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.45), radius: 16, y: 6)
+    }
+
+    private var status: String {
+        item.notInBar ? L("Not in the menu bar") : item.hiddenHere ? L("Hidden in the menu bar") : L("In the menu bar")
+    }
+    private var statusColor: Color { item.notInBar ? .secondary : item.hiddenHere ? .orange : .secondary }
+
+    private var progressRow: some View {
+        HStack(spacing: 10) {
+            ProgressView().controlSize(.small).frame(width: 18)
+            Text(switching.pending?.on == true ? L("Showing %@ in the menu bar…", item.appName) : L("Hiding %@ from the menu bar…", item.appName))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8).frame(height: Self.rowHeight)
+    }
+
+    private func row(_ title: String, _ symbol: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+        ActionRow(title: title, symbol: symbol, disabled: disabled, action: action)
+    }
+}
+
+private struct ActionRow: View {
+    let title: String
+    let symbol: String
+    let disabled: Bool
+    var tint: Color = .accentColor
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).font(.system(size: 12, weight: .medium)).frame(width: 18)
+                Text(title).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 8).frame(height: ItemActionCard.rowHeight)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(tint.opacity(hover && !disabled ? 0.85 : 0)))
+            .foregroundStyle(hover && !disabled ? Color.white : Color.primary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.4 : 1)
+        .onHover { hover = $0 }
     }
 }

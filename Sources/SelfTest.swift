@@ -159,7 +159,7 @@ enum SelfTest {
         print(String(repeating: "-", count: 96))
         for i in items {
             let icon = IconCache.shared.cached(i) != nil ? "captured" : (i.captureRect != nil ? "capturable" : "fallback")
-            print(String(format: "%-40@ %@  x=%6.0f  icon=%@", i.displayName as NSString, i.hiddenHere ? "HIDDEN on built-in " : "visible on built-in", i.frame.minX, icon))
+            print(String(format: "%-40@ %@  x=%6.0f  icon=%@", i.displayName as NSString, i.notInBar ? "SWITCHED OFF       " : i.hiddenHere ? "HIDDEN on built-in " : "visible on built-in", i.frame.minX, icon))
         }
         guard args.contains("--selftest") else { return }
 

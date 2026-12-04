@@ -3,6 +3,11 @@ import SwiftUI
 import Combine
 import QuartzCore
 
+extension Notification.Name {
+    /// An app was shown or hidden in the menu bar: lists of items are out of date.
+    static let menuBarSwitched = Notification.Name("allmenus.menuBarSwitched")
+}
+
 final class ShelfWindow: NSPanel {
     var keyHandler: ((NSEvent) -> Bool)?
     var onKeyChange: ((Bool) -> Void)?
@@ -40,6 +45,7 @@ final class ShelfController: NSObject {
     private let measurer = NSHostingView(rootView: AnyView(EmptyView()))
 
     private var outsideMonitor: Any?
+    private var rightMonitor: Any?
     private var exitTimer: Timer?
     private var outsideSince: Date?
     private var openedByHover = false
@@ -115,14 +121,44 @@ final class ShelfController: NSObject {
 
         model.onPick = { [weak self] in self?.pick($0) }
         window.onKeyChange = { [weak self] key in
-            self?.model.lastTyped = Date()
-            self?.model.searchFocused = key
+            guard let self else { return }
+            if key {
+                // Shown as focused only once macOS lets the shelf keep the keyboard (see checkMouseExit).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    guard let self, self.window.isKeyWindow else { return }
+                    self.model.lastTyped = Date()
+                    self.model.searchFocused = true
+                }
+            } else {
+                self.model.searchFocused = false
+                // Taken back right after the shelf asked for it: macOS doesn't let an app take the keyboard on a mere
+                // pointer move. Don't ask again during this opening (a click in the shelf still gives it the keyboard).
+                if let t = self.keyAskedAt, Date().timeIntervalSince(t) < 0.6 { self.keyRefused = true }
+            }
         }
         // Clicking the search box gives the shelf the keyboard (e.g. after opening it by hovering the notch).
         model.onFocusSearch = { [weak self] in
             guard let self else { return }
             self.openedByHover = false
             self.window.makeKey()
+        }
+        model.onAction = { [weak self] item, action in
+            guard let self else { return }
+            withAnimation(.easeOut(duration: 0.12)) { self.model.actionsFor = nil }
+            switch action {
+            case .open: self.pick(item)
+            case .pin: Settings.shared.togglePinned(item.cacheKey)
+            // The shelf stays open: the item shows its progress there, and the list is read again when done.
+            case .hide, .show: Self.switchApp(item, on: action == .show, display: self.screen.map(MenuExtras.cgBounds))
+            case .quit: Self.quitApp(item, display: self.screen.map(MenuExtras.cgBounds))
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .menuBarSwitched, object: nil, queue: .main) { [weak self] n in
+            guard let self, self.model.open, let items = n.object as? [MenuExtra], !DemoContent.enabled else { return }
+            self.model.items = items
+            self.model.iconSnapshot.merge(Dictionary(items.compactMap { i in (IconCache.shared.cached(i) ?? IconCache.fallback(i)).map { (i.id, $0) } },
+                                                     uniquingKeysWith: { a, _ in a })) { old, _ in old }
+            self.relayout(animated: true)
         }
         model.onSettings = { [weak self] in
             self?.close(animated: false)
@@ -165,7 +201,7 @@ final class ShelfController: NSObject {
     func toggle() { model.open ? close(animated: true) : show(byHover: false) }
 
     private func content() -> AnyView {
-        AnyView(ShelfContent(model: model, settings: Settings.shared).fixedSize().modifier(DarkIf(on: !model.glass)))
+        AnyView(ShelfContent(model: model, settings: Settings.shared).id(Settings.shared.language).fixedSize().modifier(DarkIf(on: !model.glass)))
     }
 
     /// Measures the content for the model as it is *now*. A fresh view identity each time: reusing
@@ -209,6 +245,8 @@ final class ShelfController: NSObject {
         model.iconSnapshot = DemoContent.enabled ? DemoContent.icons(for: model.items) : Dictionary(model.items.compactMap { i in
             (IconCache.shared.cached(i) ?? IconCache.fallback(i)).map { (i.id, $0) } }, uniquingKeysWith: { a, _ in a })
         openedByHover = byHover
+        keyRefused = false
+        keyAskedAt = nil
         closing = false
 
         // Geometry: a neck as wide as the notch (none in glass style or without a notch).
@@ -395,6 +433,7 @@ final class ShelfController: NSObject {
         guard model.open || window.isVisible else { return }
         removeMonitors()
         model.open = false
+        model.actionsFor = nil
         if !picked {
             // The menu bar is in its normal state now: a good moment to refresh icons for next time.
             let items = model.items
@@ -503,6 +542,7 @@ final class ShelfController: NSObject {
     var presentedContentOpacity: Float { host.layer?.presentation()?.opacity ?? host.layer?.opacity ?? 0 }
 
     private func pick(_ item: MenuExtra) {
+        model.actionsFor = nil
         if DemoContent.enabled { close(animated: true, picked: true); return }
         let st = Settings.shared
         guard st.flyToMenuBar, st.effectiveAnimation == .full else {
@@ -535,10 +575,96 @@ final class ShelfController: NSObject {
         return NSRect(x: wf.minX + cx - bodyW / 2, y: wf.maxY - bodyBottom, width: bodyW, height: bodyBottom)
     }
 
+    /// Shows or hides the item's app in the menu bar (off the main thread), then reads the menu bar again.
+    /// One at a time: a request while another is under way is ignored (the views don't offer it then).
+    static func switchApp(_ item: MenuExtra, on: Bool, display: CGRect?) {
+        let state = MenuBarSwitchState.shared
+        guard state.begin(item, on: on) else { NSSound.beep(); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = MenuBarSwitch.set(item, on: on)
+            // Read again now, so whatever shows the items is up to date the moment the progress ends.
+            let shown = display ?? NSScreen.main.map(MenuExtras.cgBounds)
+            let items = MenuExtras.enumerate(viewDisplay: shown)
+            ItemsCache.shared.prefetch(for: shown)
+            DispatchQueue.main.async {
+                state.end()
+                NotificationCenter.default.post(name: .menuBarSwitched, object: items)
+                if r == .done { Settings.shared.tap(.levelChange) }
+                tell(r, item: item, on: on)
+            }
+        }
+    }
+
+    /// Asks the item's app to quit, as its own Quit command would (it may ask about unsaved work first, or refuse).
+    /// Once it has quit, the menu bar is read again so the shelf drops it.
+    static func quitApp(_ item: MenuExtra, display: CGRect?, done: ((Bool) -> Void)? = nil) {
+        guard !item.isSystem, let app = NSRunningApplication(processIdentifier: item.pid) else { done?(false); return }
+        app.terminate()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let end = Date().addingTimeInterval(8)
+            while !app.isTerminated, Date() < end { usleep(100_000) }
+            let quit = app.isTerminated
+            let items = MenuExtras.enumerate(viewDisplay: display ?? NSScreen.main.map(MenuExtras.cgBounds))
+            DispatchQueue.main.async {
+                if quit { NotificationCenter.default.post(name: .menuBarSwitched, object: items) }
+                done?(quit)
+            }
+        }
+    }
+
+    /// Says what happened when it isn't what was asked for (done: the icon simply comes or goes).
+    static func tell(_ r: MenuBarSwitch.Result, item: MenuExtra, on: Bool) {
+        let text: String
+        switch r {
+        case .done: return
+        case .already:
+            text = on ? L("%@ is already allowed in the menu bar in System Settings. The app itself hides its icon: look for a menu bar option in its settings.", item.appName)
+                      : L("%@ is already switched off in System Settings.", item.appName)
+        case .notFound: text = L("%@ wasn't found in System Settings > Menu Bar. Switch it there yourself: the pane is open.", item.appName)
+        case .failed: text = L("System Settings didn't take the change for %@. Switch it there yourself: the pane is open.", item.appName)
+        }
+        let a = NSAlert()
+        a.messageText = on ? L("Show in the Menu Bar") : L("Hide from the Menu Bar")
+        a.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
+    }
+
+    /// The item a click at `p` (content coordinates, top-left origin) is on. In the list the recorded frame is the icon's:
+    /// a row is the whole width at its height. In the grid it is the whole tile. The nearest one wins.
+    func item(at p: CGPoint) -> String? {
+        let shown = Set(model.flat.map(\.id))
+        let list = Settings.shared.layout == .list
+        let hits = model.itemFrames.filter { k, f in
+            guard shown.contains(k) else { return false }
+            return list ? abs(p.y - f.midY) <= max(f.height / 2, 18) && p.x >= 0 : tile(f).contains(p)
+        }
+        return hits.min(by: { list ? abs(p.y - $0.value.midY) < abs(p.y - $1.value.midY)
+                                   : hypot(p.x - $0.value.midX, p.y - $0.value.midY) < hypot(p.x - $1.value.midX, p.y - $1.value.midY) })?.key
+    }
+
+    /// A grid tile's recorded frame is the whole tile; the 6-point gaps between tiles count half to each side.
+    private func tile(_ f: CGRect) -> CGRect { f.insetBy(dx: -3, dy: -3) }
+
+    var itemFramesForTest: [String: CGRect] { model.itemFrames }
+    var flatForTest: [MenuExtra] { model.flat }
+
     private func installMonitors() {
         removeMonitors()
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             self?.close(animated: true)
+        }
+        // Right-click on an item: its action card, instead of the system's menu.
+        rightMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] e in
+            guard let self, e.window === self.window else { return e }
+            let p = self.host.convert(e.locationInWindow, from: nil)
+            let y = self.host.isFlipped ? p.y : self.host.bounds.height - p.y
+            guard let id = self.item(at: CGPoint(x: p.x, y: y))
+            else { withAnimation(.easeOut(duration: 0.12)) { self.model.actionsFor = nil }; return nil }
+            self.openedByHover = false   // working with the shelf on purpose: don't close when the pointer drifts off
+            self.model.selectedID = id
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) { self.model.actionsFor = id }
+            return nil
         }
         outsideSince = nil
         exitTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMouseExit() }
@@ -546,16 +672,24 @@ final class ShelfController: NSObject {
 
     private func removeMonitors() {
         if let m = outsideMonitor { NSEvent.removeMonitor(m); outsideMonitor = nil }
+        if let m = rightMonitor { NSEvent.removeMonitor(m); rightMonitor = nil }
         exitTimer?.invalidate(); exitTimer = nil
     }
 
     /// Opened by hovering the notch → leaving the panel closes it again, like a Dynamic Island.
+    /// When the pointer last asked for the keyboard, and whether macOS gave it straight back.
+    private var keyAskedAt: Date?
+    private var keyRefused = false
+
     private func checkMouseExit() {
         guard openedByHover, model.open else { return }
         let p = NSEvent.mouseLocation
         let inside = bodyScreenRect.insetBy(dx: -14, dy: -14).contains(p)
         let belowNotch = p.y < (screen?.frame.maxY ?? 0) - model.topInset
-        if inside && belowNotch && !window.isKeyWindow { window.makeKey() }
+        if inside && belowNotch && !window.isKeyWindow && !keyRefused {
+            keyAskedAt = Date()
+            window.makeKey()
+        }
         guard Settings.shared.closeOnMouseExit else { return }
         if inside { outsideSince = nil; return }
         if outsideSince == nil { outsideSince = Date() }
@@ -571,7 +705,8 @@ final class ShelfController: NSObject {
         openedByHover = false
         switch Int(e.keyCode) {
         case 53:  // esc
-            if model.keys.isEmpty { close(animated: true) } else { model.keys = []; model.selectedID = nil }
+            if model.actionsFor != nil { withAnimation(.easeOut(duration: 0.12)) { model.actionsFor = nil } }
+            else if model.keys.isEmpty { close(animated: true) } else { model.keys = []; model.selectedID = nil }
         case 123, 126: model.move(-1)
         case 124, 125: model.move(1)
         case 36, 76:

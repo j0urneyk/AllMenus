@@ -22,6 +22,12 @@ AM="./All Menus.app/Contents/MacOS/AllMenus"
 | `"$AM" --render-notch out.png` | Renders the shelf as it looks under a notch, off screen |
 | `"$AM" --render-ui <folder> -AppleLanguages "(en)"` | Renders the shelf, all Settings tabs and the permission guide off screen (`--simulate-missing` for the no-permission state) |
 | `"$AM" --hangul-test` | Korean 2-set composition and Korean search (see below) |
+| `"$AM" --right-click-test` | Opens the shelf (the pointer isn't touched) and checks, for every item, that a right-click at its icon, its name, the far end of its row, just above and below (list), or at the tile's corners, edges and the gap next to it (grid) hits that item |
+| `"$AM" --quit-test` | With `Tests/fixture icons <dir>` running: quits the fixture the way the action card does, and checks it is gone from the list |
+| `"$AM" --switch-test` | With `Tests/fixture icons <dir>` running: hides the fixture through System Settings → Menu Bar, checks it's gone from the menu bar and still known, shows it again, and checks Settings is left as it was. Only ever the fixture's switch |
+| `"$AM" --hide-probe local.allmenus.hidetest` | With the fixture built as `AllMenus Test.app` (bundle identifier `local.allmenus.hidetest`): presses each of its items directly through Accessibility, also when switched off in System Settings → Menu Bar, and says what opened |
+| `"$AM" --spacing-test <bundle id>` | With the fixture built as an app bundle (`local.allmenus.fixture`): narrows its items, reopens it, measures its windows, restores, and checks that no other app's value changed |
+| `"$AM" --language-test <folder>` | Switches the language while windows stay open: the text changes, the choice is stored where macOS expects it, and "Same as macOS" removes it again |
 | `python3 Tools/check_l10n.py` | Translations complete, format specifiers matching, no Korean outside the Korean-language feature |
 
 ## Test fixture

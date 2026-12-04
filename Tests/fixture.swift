@@ -1,6 +1,8 @@
 // Test fixture for All Menus.
 //   fixture overflow N      – N wide text status items with static menus (forces menu bar overflow)
 //   fixture icons <outdir>  – status items with known images; writes the exact images (@2x) as ground truth
+//   (as AllMenus Test.app)   – a menu item and a click-only item, for hiding tests
+//   fixture spacing          – two items of fixed width; also what it does inside an app bundle (see --spacing-test)
 //   fixture clicktypes <log> [type...] – one item per way of handling clicks found in real apps that ignore
 //                             Accessibility "press"; every event they get and every open/close goes to <log>.
 //                             Types: menu (ordinary, control), monitor, event, view, gesture. See ClickTypes.
@@ -154,6 +156,16 @@ if args.count > 1 && args[1] == "icons" {
         it.menu = menu("Fixture \(name)")
         items.append(it)
         writePNG(img, "\(out)/\(name).png")
+    }
+} else if Bundle.main.bundleIdentifier == "local.allmenus.hidetest" {
+    // Built as "AllMenus Test.app" (see --hide-probe): an ordinary menu item and one that reacts only to clicks,
+    // for checking what still opens once its menu bar switch is off in System Settings.
+    ClickTypes.start(log: NSTemporaryDirectory() + "allmenus-hidetest.log", types: ["menu", "monitor"])
+} else if args.count > 1 && args[1] == "spacing" || Bundle.main.bundleIdentifier == "local.allmenus.fixture" {
+    for l in [30.0, 44.0] {
+        let it = NSStatusBar.system.statusItem(withLength: l)
+        it.button?.title = "S"
+        items.append(it)
     }
 } else if args.count > 1 && args[1] == "clicktypes" {
     ClickTypes.start(log: args[2], types: args.count > 3 ? Array(args[3...]) : ["menu", "monitor", "event", "view", "gesture"])

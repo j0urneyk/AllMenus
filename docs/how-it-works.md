@@ -57,6 +57,27 @@ The size is measured once when the shelf opens and stays fixed while it is open.
 - **Hidden item** (behind the notch, touching it, or not drawn at all): it really lives behind the notch, so the icon is drawn into the notch. It travels below the menu bar to just under the notch, rises, shrinks and disappears while the notch's lower edge glows, and the menu opens. On a display without a notch it fades out just under the menu bar, where the menu opens.
 - The flight is Core Animation on a separate click-through overlay window. When the icon lands where a menu is about to open, the overlay drops below menu level so nothing covers the menu.
 
+## Items not in the menu bar
+System Settings → Menu Bar has a switch per app. No API sets it, so `MenuBarSwitch` presses it the way a user would: it opens that pane (`x-apple.systempreferences:com.apple.ControlCenter-Settings.extension`) without activating Settings, finds the row by the app's name (exact first, then ignoring case; exactly one row and one switch on it), reads the value, presses it through Accessibility and reads it back. Settings is closed again if it wasn't open; if anything goes wrong it is left open at that pane for the user.
+- An item not shown in any menu bar is still exposed by its app through Accessibility, outside any menu bar: an app started with the switch off reports the lower left corner of the screen, one switched off while running keeps its last spot moved just above the bar. Apps that hide their own item (an option in the app) look the same, so the shelf says "not in the menu bar", not "switched off"; showing such an item finds its switch already on and says so.
+- Measured with a test app: a menu item opens by `AXPress` with the switch off, and its menu shows below the menu bar near the notch. An item that reacts only to clicks can't be clicked (there's nothing to click), so its app is opened again.
+- Items not in the menu bar are never clicked and fly into the notch.
+- Moving items to reorder the menu bar was tried and dropped: when there isn't room for all of them, macOS decides which to hide, so the result can't be promised (`spike/menubar-order/FINDINGS.md`).
+
+## Right-click: the action card
+A right-click (or two-finger click) on an item opens a card in the shelf's own style instead of a system menu: the item's state (in the menu bar, hidden behind the notch, not in the menu bar) and what can be done: open it, hide it from the menu bar or show it again (whichever fits its state), pin or unpin it, and quit its app (apart, under a divider; not for macOS's own items).
+- The click is caught by a local event monitor on the shelf's window and matched to an item by the frames the item views report in the shelf content's coordinate space: in the list the icon's frame stands for the whole row at its height, in the grid the frame is the whole tile and the gaps between tiles count half to each side.
+- The card sits below the item, or above it when there's no room, over the content, so the shelf keeps its size. A click elsewhere in the shelf or esc closes it.
+- Hiding or showing keeps the shelf open. While it runs (the System Settings window flashes up), the item is dimmed with a spinner and can't be clicked, the footer says what is happening, and every other show/hide is unavailable: one at a time. When done, the menu bar is read again and the item moves to its section.
+- Quitting asks the app to terminate (`NSRunningApplication.terminate`), like its own Quit command; once it has quit, the menu bar is read again.
+
+## Spacing
+A status item is as wide as its content plus a spacing, 16 points by default, which AppKit reads from the preferences of the item's app (`NSStatusItemSpacing`) when the app creates the item. Measured with a test app: the width is content + spacing for fixed and variable lengths, from 2 to 16, and icons aren't clipped. `MenuBarSpacing` writes 8 (Narrow) or 2 (Narrowest) for the apps chosen in Settings.
+- What an app had before is remembered and put back; every write is read back before it counts.
+- The change shows once the app has been opened again: whether a running app already uses it is told by its start time. Reopening happens only when asked for, after a confirmation.
+- Sandboxed apps are left out: their preferences are in a container macOS guards. macOS's own items are left out, too.
+- Narrow items don't disturb the icon images: the background removal test gives the same result at 2 as at 16 points.
+
 ## Settings and data
 - Preferences are stored in the app's defaults domain (`local.allmenus`). The app was first called MenuShelf (`local.menushelf`); preferences saved under that identifier are moved over once on first launch.
 - Global shortcut: Carbon `RegisterEventHotKey` (no extra permission). Notch hover: the pointer position is sampled 30 times a second, because mouse-moved events barely arrive while the pointer is over the menu bar.

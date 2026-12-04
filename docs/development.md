@@ -33,6 +33,8 @@ This creates a self-signed **"All Menus Local Signing"** certificate (valid for 
 | `Sources/main.swift` | App delegate, launch, and the command-line test and render modes |
 | `Sources/MenuExtras.swift` | Reading menu bar items (Accessibility), hidden detection, opening items, background prefetch |
 | `Sources/ItemOpener.swift` | Opening items that ignore a press: real click, remembered click, opening the app again |
+| `Sources/MenuBarSwitch.swift` | Showing and hiding apps in the menu bar through System Settings |
+| `Sources/MenuBarSpacing.swift` | Spacing of chosen apps' items |
 | `Sources/IconCache.swift`, `Sources/Matting.swift` | Capturing icons and separating them from the menu bar background |
 | `Sources/ShelfController.swift` | The shelf window: placement, open/close morph, mask, keyboard, auto-dismiss |
 | `Sources/ShelfView.swift` | SwiftUI content: shelf path, grid and list layouts, search, caret |
@@ -47,7 +49,8 @@ This creates a self-signed **"All Menus Local Signing"** certificate (valid for 
 | `Tools/` | Icon generator, translations, localization checker, signing-certificate script |
 
 ## Localization
-English and Korean. The app follows the macOS language; any other language gets English.
+English and Korean. The app follows the macOS language (any other language gets English) unless another one is chosen in Settings → General.
+- The choice is stored as `AppleLanguages` in the app's defaults, which is also where macOS keeps its per-app language (System Settings → General → Language & Region → Applications), so the two always agree. The app's own text changes at once (`Localization` looks strings up in the chosen `.lproj`); text macOS draws for the app follows at the next launch.
 - All UI text goes through `L("English source text")`; text with values uses format strings, e.g. `L("%ld items", n)`.
 - Korean translations live in `Tools/strings.py` (English → Korean). The build writes `Resources/en.lproj` and `Resources/ko.lproj` from it (both are generated and not committed).
 - `python3 Tools/check_l10n.py` fails on a key without a Korean translation, a format-specifier mismatch (`%ld`, `%@`) between key and translation, or Korean text anywhere in the project outside the Korean-language feature itself. Lines that are part of that feature (the Hangul tables for Korean search, the 2-set keyboard map, the names Korean macOS gives system items) are tagged `// ko-data`.

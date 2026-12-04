@@ -46,7 +46,9 @@ enum FlyTo {
     }
 
     static func route(to item: MenuExtra, glyph: CGSize) -> Route {
-        let end = appKitRect(item.frame)
+        // Switched-off items have no place: they go into the notch, of the screen the pointer is on.
+        let end = item.notInBar ? (NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }.map {
+            NSRect(x: $0.frame.midX, y: $0.frame.maxY - 1, width: 1, height: 1) } ?? .zero) : appKitRect(item.frame)
         let scr = NSScreen.screens.first { $0.frame.contains(NSPoint(x: end.midX, y: end.midY)) }
             ?? NSScreen.screens.min { abs($0.frame.maxY - end.maxY) < abs($1.frame.maxY - end.maxY) } ?? NSScreen.screens[0]
         let barH = max(scr.frame.maxY - scr.visibleFrame.maxY, scr.safeAreaInsets.top, NSStatusBar.system.thickness)

@@ -2,7 +2,7 @@ import SwiftUI
 import ServiceManagement
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general, shortcut, appearance, items, permissions, about
+    case general, shortcut, appearance, items, spacing, permissions, about
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -10,6 +10,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .shortcut: L("Shortcut")
         case .appearance: L("Appearance")
         case .items: L("Items")
+        case .spacing: L("Spacing")
         case .permissions: L("Permissions")
         case .about: L("About")
         }
@@ -20,6 +21,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .shortcut: "command"
         case .appearance: "paintbrush.fill"
         case .items: "square.grid.2x2.fill"
+        case .spacing: "arrow.left.and.right"
         case .permissions: "lock.shield.fill"
         case .about: "info"
         }
@@ -30,6 +32,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .shortcut: .indigo
         case .appearance: .pink
         case .items: .orange
+        case .spacing: .green
         case .permissions: .blue
         case .about: .teal
         }
@@ -77,6 +80,7 @@ struct PaneIcon: View {
 
 struct SettingsView: View {
     @ObservedObject var nav: SettingsNav
+    @ObservedObject private var s = Settings.shared
 
     var body: some View {
         NavigationSplitView {
@@ -86,6 +90,7 @@ struct SettingsView: View {
                     .tag(p)
             }
             .navigationSplitViewColumnWidth(min: 180, ideal: 190, max: 220)
+            .id(s.language)
         } detail: {
             Group {
                 switch nav.pane ?? .general {
@@ -93,10 +98,12 @@ struct SettingsView: View {
                 case .shortcut: ShortcutPane()
                 case .appearance: AppearancePane()
                 case .items: ItemsPane()
+                case .spacing: SpacingPane()
                 case .permissions: PermissionsPane()
                 case .about: AboutPane()
                 }
             }
+            .id(s.language)   // text is looked up when a view is built: build them anew in the new language
             .navigationTitle((nav.pane ?? .general).title)
         }
         .frame(minWidth: 700, minHeight: 480)
@@ -112,6 +119,11 @@ struct GeneralPane: View {
 
     var body: some View {
         Form {
+            Section {
+                Picker(L("Language"), selection: $s.language) {
+                    ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
+                }
+            }
             Section(L("Startup")) {
                 Toggle(L("Open at login"), isOn: Binding(get: { login }, set: { on in
                     do {
@@ -360,6 +372,7 @@ struct AppearancePane: View {
 
 struct ItemsPane: View {
     @ObservedObject var s = Settings.shared
+    @ObservedObject private var switching = MenuBarSwitchState.shared
     @State private var items: [MenuExtra] = []
 
     var body: some View {
@@ -378,12 +391,15 @@ struct ItemsPane: View {
             .listStyle(.inset(alternatesRowBackgrounds: true))
             HStack {
                 Button(L("Reset to Menu Bar Order")) { s.order = []; s.pinnedKeys = []; s.hiddenKeys = [] }
+                Button(L("Hide Apps from the Menu Bar…")) { NSWorkspace.shared.open(MenuExtras.menuBarSettingsURL) }
+                    .help(L("Opens System Settings > Menu Bar. Apps switched off there stay in the shelf and still open."))
                 Spacer()
                 Button { items = MenuExtras.enumerate() } label: { Label(L("Refresh"), systemImage: "arrow.clockwise") }
             }
             .padding(14)
         }
         .onAppear { items = MenuExtras.enumerate() }
+        .onReceive(NotificationCenter.default.publisher(for: .menuBarSwitched)) { n in items = n.object as? [MenuExtra] ?? MenuExtras.enumerate() }
     }
 
     private func row(_ item: MenuExtra) -> some View {
@@ -398,7 +414,9 @@ struct ItemsPane: View {
                 Text(item.shortName).fontWeight(.medium)
                 HStack(spacing: 4) {
                     Text(item.shortName == item.appName ? (item.title.isEmpty ? item.detail : item.title) : item.appName)
-                    if item.hiddenHere {
+                    if item.notInBar {
+                        Text(L("· not in the menu bar")).foregroundStyle(.secondary)
+                    } else if item.hiddenHere {
                         Text(L("· hidden in the menu bar")).foregroundStyle(.orange)
                     }
                 }
@@ -411,11 +429,112 @@ struct ItemsPane: View {
             }
             .buttonStyle(.plain)
             .help(pinned ? L("Unpin") : L("Pin to front"))
+            if !item.isSystem {
+                if switching.isPending(item) {
+                    ProgressView().controlSize(.small).frame(width: 22)
+                        .help(switching.pending?.on == true ? L("Showing %@ in the menu bar…", item.appName) : L("Hiding %@ from the menu bar…", item.appName))
+                } else {
+                    // One button for the one thing that fits: hide what is in the menu bar, show what isn't.
+                    Button { ShelfController.switchApp(item, on: item.notInBar, display: nil) } label: {
+                        Image(systemName: item.notInBar ? "eye" : "eye.slash")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(switching.pending != nil)
+                    .help(item.notInBar ? L("Show in the Menu Bar") : L("Hide from the Menu Bar"))
+                }
+            }
             Toggle("", isOn: Binding(get: { shown }, set: { s.setHidden(key, !$0) }))
                 .toggleStyle(.switch).labelsHidden().controlSize(.small)
                 .help(L("Show in the shelf"))
         }
         .padding(.vertical, 3)
+    }
+}
+
+// MARK: - Spacing
+
+struct SpacingPane: View {
+    @ObservedObject var m = MenuBarSpacing.shared
+    @State private var asking: MenuBarSpacing.App?
+    @State private var refused: String?
+
+    var body: some View {
+        Form {
+            Section {
+                Picker(L("Space around menu bar icons"), selection: $m.level) {
+                    ForEach(MenuBarSpacing.Level.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+            } footer: {
+                Text(L("Narrower icons leave room for more of them next to the notch. Nothing is moved. An app uses the new spacing once it has been opened again."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                if m.apps.isEmpty { Text(L("Looking for apps in the menu bar…")).foregroundStyle(.secondary) }
+                ForEach(m.apps) { row($0) }
+            } header: {
+                HStack {
+                    Text(L("Apps"))
+                    Spacer()
+                    Button(L("Choose All")) { m.chooseAll() }.buttonStyle(.link).disabled(m.level.points == nil)
+                }
+            } footer: {
+                if m.gain > 0 {
+                    Text(L("About %ld points more room once the chosen apps have been opened again.", m.gain)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section {
+                LabeledContent {
+                    Button(L("Restore All")) { m.restoreAll() }
+                } label: {
+                    Text(L("Put every app back to its own spacing"))
+                    Text(L("Do this before you remove All Menus: the spacing is kept in each app's preferences."))
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { m.refresh() }
+        .alert(L("Quit and reopen %@?", asking?.name ?? ""), isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { a in
+            Button(L("Reopen")) { m.reopen(a) { if !$0 { refused = a.name } } }
+            Button(L("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L("Whatever the app is doing is interrupted, such as a VPN connection. It may ask about unsaved changes."))
+        }
+        .alert(L("%@ didn't quit", refused ?? ""), isPresented: Binding(get: { refused != nil }, set: { if !$0 { refused = nil } })) {
+            Button(L("OK")) {}
+        } message: {
+            Text(L("Quit and open it yourself to use the new spacing."))
+        }
+    }
+
+    private func row(_ a: MenuBarSpacing.App) -> some View {
+        let state = m.state(a)
+        return HStack(spacing: 10) {
+            Image(nsImage: a.icon ?? NSImage()).resizable().frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(a.name)
+                if let t = text(state) { Text(t).font(.caption).foregroundStyle(state == .failed ? .red : .secondary) }
+            }
+            Spacer()
+            if m.reopening.contains(a.id) { ProgressView().controlSize(.small) }
+            else if state == .waiting || state == .waitingForNormal, a.canReopen {
+                Button(L("Reopen…")) { asking = a }.controlSize(.small)
+            }
+            Toggle("", isOn: Binding(get: { m.chosen.contains(a.id) && state != .sandboxed }, set: { m.set(a.id, $0) }))
+                .toggleStyle(.switch).labelsHidden().controlSize(.small)
+                .disabled(state == .sandboxed || (m.level.points == nil && !m.chosen.contains(a.id)))
+        }
+    }
+
+    private func text(_ s: MenuBarSpacing.State) -> String? {
+        switch s {
+        case .unchanged: nil
+        case .inUse: L("Uses this spacing")
+        case .waiting: L("Takes effect when it's opened again")
+        case .waitingForNormal: L("Back to its own spacing when it's opened again")
+        case .sandboxed: L("Can't be changed: macOS guards this app's preferences")
+        case .failed: L("macOS didn't accept the change")
+        }
     }
 }
 

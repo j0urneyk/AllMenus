@@ -102,6 +102,8 @@ final class Settings: ObservableObject {
     @Published var flyToMenuBar: Bool { didSet { d.set(flyToMenuBar, forKey: "flyToMenuBar") } }
     @Published var animation: AnimationMode { didSet { d.set(animation.rawValue, forKey: "animation") } }
     @Published var haptics: Bool { didSet { d.set(haptics, forKey: "haptics") } }
+    /// Set the new language before the change is announced, so everything redrawn because of it is in that language.
+    @Published var language: AppLanguage { willSet { if newValue != language { Localization.chosen = newValue } } }
     @Published var layout: ShelfLayout { didSet { d.set(layout.rawValue, forKey: "layout") } }
 
     /// A light tap on Force Touch trackpads (silently does nothing elsewhere).
@@ -152,6 +154,7 @@ final class Settings: ObservableObject {
         flyToMenuBar = d.bool(forKey: "flyToMenuBar")
         animation = AnimationMode(rawValue: d.string(forKey: "animation") ?? "") ?? .full
         haptics = d.bool(forKey: "haptics")
+        language = Localization.chosen
         layout = ShelfLayout(rawValue: d.string(forKey: "layout") ?? "") ?? .grid
         hiddenKeys = d.stringArray(forKey: "hiddenKeys") ?? []
         pinnedKeys = d.stringArray(forKey: "pinnedKeys") ?? []

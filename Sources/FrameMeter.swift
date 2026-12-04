@@ -12,7 +12,7 @@ final class FrameMeter: NSObject, SCStreamOutput {
     private var times: [CFTimeInterval] = []
     private(set) var refreshRate = 0
 
-    func start(region: CGRect, screen: NSScreen, ready: @escaping () -> Void) {
+    func start(region: CGRect, screen: NSScreen, ready: @escaping @Sendable () -> Void) {
         refreshRate = screen.maximumFramesPerSecond
         Task {
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),

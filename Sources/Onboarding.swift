@@ -12,7 +12,7 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
             w.titleVisibility = .hidden
             w.isMovableByWindowBackground = true
             w.isReleasedWhenClosed = false
-            w.contentViewController = NSHostingController(rootView: OnboardingView { [weak self] in self?.finish() })
+            w.contentViewController = NSHostingController(rootView: OnboardingRoot { [weak self] in self?.finish() })
             w.setContentSize(NSSize(width: 560, height: 480))
             w.center()
             w.delegate = self
@@ -96,6 +96,13 @@ struct NotchIllustration: View {
         go()
         Timer.scheduledTimer(withTimeInterval: 3.6, repeats: true) { _ in go() }
     }
+}
+
+/// Builds the guide anew when the language changes.
+struct OnboardingRoot: View {
+    let done: () -> Void
+    @ObservedObject private var settings = Settings.shared
+    var body: some View { OnboardingView(done: done).id(settings.language) }
 }
 
 struct OnboardingView: View {
