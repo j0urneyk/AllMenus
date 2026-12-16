@@ -38,6 +38,8 @@ KO = {
     "A translucent glass panel below the menu bar": "메뉴바 아래 반투명 유리 패널",
     "Grid": "격자",
     "List": "목록",
+    "Grid (⌘1)": "격자 (⌘1)",
+    "List (⌘2)": "목록 (⌘2)",
     "Full": "전체",
     "Simple": "간단히",
     "Off": "끄기",

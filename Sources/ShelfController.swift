@@ -17,6 +17,12 @@ final class ShelfWindow: NSPanel {
     // Allowed to sit over the menu bar, so the panel can grow out of the notch.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override func keyDown(with e: NSEvent) { if keyHandler?(e) != true { super.keyDown(with: e) } }
+    /// ⌘ pressed: ⌘1 / ⌘2 may follow (used to get a layout change ready while the second key comes).
+    var onCommandDown: (() -> Void)?
+    override func flagsChanged(with e: NSEvent) {
+        if e.modifierFlags.contains(.command) { onCommandDown?() }
+        super.flagsChanged(with: e)
+    }
 }
 
 private final class FlippedView: NSView {
@@ -158,6 +164,7 @@ final class ShelfController: NSObject {
         NotificationCenter.default.addObserver(forName: .menuBarSwitched, object: nil, queue: .main) { [weak self] n in
             guard let self, self.model.open, let items = n.object as? [MenuExtra], !DemoContent.enabled else { return }
             self.model.items = items
+            self.prepared = nil
             self.model.iconSnapshot.merge(Dictionary(items.compactMap { i in (IconCache.shared.cached(i) ?? IconCache.fallback(i)).map { (i.id, $0) } },
                                                      uniquingKeysWith: { a, _ in a })) { old, _ in old }
             self.relayout(animated: true)
@@ -170,10 +177,24 @@ final class ShelfController: NSObject {
         // re-measures: results change inside the size the shelf opened with.
         Settings.shared.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async {
-                self?.model.objectWillChange.send()
-                self?.relayout(animated: true)
+                guard let self else { return }
+                if self.skipSettingsRelayout { self.skipSettingsRelayout = false; return }   // switchLayout did it
+                self.prepared = nil
+                self.model.objectWillChange.send()
+                self.relayout(animated: true)
             }
         }.store(in: &subs)
+        model.onLayout = { [weak self] in self?.switchLayout(to: $0) }
+        model.selection.$id.sink { [weak self] _ in self?.lastSelectionChange = CACurrentMediaTime() }.store(in: &subs)
+        // A new search starts at the top of its results.
+        model.$query.removeDuplicates().dropFirst().sink { [weak self] _ in
+            DispatchQueue.main.async { self?.scroll(to: 0, animated: false) }
+        }.store(in: &subs)
+        // ⌘1 / ⌘2: get the layout change ready as soon as ⌘ goes down (the digit comes 100 ms or more later).
+        window.onCommandDown = { [weak self] in
+            guard let self, Settings.shared.effectiveAnimation == .full else { return }
+            self.prepareLayoutSwitch()
+        }
     }
 
     /// Pays the one-time costs (SwiftUI layout of the shelf, the window's first appearance) at launch,
@@ -202,20 +223,210 @@ final class ShelfController: NSObject {
 
     func toggle() { model.open ? close(animated: true) : show(byHover: false) }
 
-    private func content() -> AnyView {
-        AnyView(ShelfContent(model: model, settings: Settings.shared).id(Settings.shared.language).fixedSize().modifier(DarkIf(on: !model.glass)))
+    private func content(layout: ShelfLayout? = nil) -> AnyView {
+        content(layout: layout, size: nil)
+    }
+    private func content(layout: ShelfLayout?, size: CGSize?) -> AnyView {
+        AnyView(ShelfContent(model: model, settings: Settings.shared, layoutOverride: layout, sizeOverride: size).id(Settings.shared.language).fixedSize().modifier(DarkIf(on: !model.glass)))
     }
 
     /// Measures the content for the model as it is *now*. A fresh view identity each time: reusing
     /// the old one let SwiftUI answer with the size from before the latest model change (e.g. the
     /// filtered "rex" results right after the search was cleared on reopening — the panel came out
     /// sized for one item while showing all of them).
+    /// The tallest the content may be: the panel reaches down to 40 pt above the bottom of the screen. Taller
+    /// content scrolls (the items between header and footer).
+    private var maxContentHeight: CGFloat {
+        guard let scr = screen ?? forcedScreen ?? NSScreen.main else { return .greatestFiniteMagnitude }
+        return scr.frame.height - 40 - (model.glass ? neckH : 0)
+    }
+    private func fit(_ s: CGSize) -> CGSize { CGSize(width: s.width, height: min(s.height, maxContentHeight)) }
+
     private var measureGeneration = 0
-    private func measure() -> CGSize {
+    private func measure(_ layout: ShelfLayout? = nil) -> CGSize {
         measureGeneration += 1
-        measurer.rootView = AnyView(content().id(measureGeneration))
+        measurer.rootView = AnyView(content(layout: layout).environment(\.recordsFrames, false).id(measureGeneration))
         measurer.layoutSubtreeIfNeeded()
-        return measurer.fittingSize
+        return fit(measurer.fittingSize)
+    }
+
+    /// A layout change, made ready ahead when the pointer heads for the toggle: pictures of the current and the
+    /// other layout (without the selection highlight) and where everything is in each, from copies of the content
+    /// laid out off screen, plus the other layout's size. Laying out and drawing takes 30–80 ms of the main thread;
+    /// done ahead, the click only has to start the animation. Valid while the items, the search and the settings
+    /// stay as they are.
+    private struct PreparedLayout {
+        let layout: ShelfLayout, query: String, size: CGSize
+        /// The scroll position the pictures were made for: the current one, and where the other layout will be
+        /// scrolled so that the anchor item (the selected one, or the first in view) stays where it is in view.
+        var oldOffset: CGFloat = 0, newOffset: CGFloat = 0
+        var anchor: String?
+        /// Whether the other layout scrolls (only then does the anchor, and so the selection, matter).
+        var anchorMatters = false
+        var old: Picture?
+        var new: Picture?
+    }
+
+    /// A picture of the content (as drawn by cacheDisplay, in its own color space: drawn again into another, such as an
+    /// IOSurface in sRGB, the orange and red dots came out visibly different) and where everything is in it.
+    struct Picture {
+        let image: CGImage
+        let frames: [String: CGRect]
+        var contents: Any { image }
+    }
+    private var prepared: PreparedLayout?
+
+    /// A copy of the shelf content in an off-screen window, to be pictured.
+    private final class OffscreenCopy {
+        let host = NSHostingView(rootView: AnyView(EmptyView()))
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 10, height: 10), styleMask: [.borderless], backing: .buffered, defer: false)
+        var frames: [String: CGRect] = [:]
+        init() { window.contentView = host }
+        func load(_ view: some View, size: CGSize, appearance: NSAppearance) {
+            frames = [:]
+            window.appearance = appearance
+            window.setContentSize(size)
+            host.frame = NSRect(origin: .zero, size: size)
+            host.rootView = AnyView(view
+                .environment(\.edgeSource, edges)
+                .environment(\.frameSink, { [weak self] id, f in self?.frames[id] = f })
+                .environment(\.showsSelection, false))
+            host.layoutSubtreeIfNeeded()
+        }
+        var scroller: NSScrollView? { ShelfController.findScrollView(host) }
+        /// How far the copy's items can scroll.
+        var maxOffset: CGFloat {
+            guard let sv = scroller, let doc = sv.documentView else { return 0 }
+            return max(0, doc.frame.height - sv.contentView.bounds.height)
+        }
+        /// The copy's own "more above / below" (its chevrons), set for the offset it is pictured at.
+        let edges = ShelfSelection()
+        func picture(offset: CGFloat) -> Picture? {
+            host.layoutSubtreeIfNeeded()
+            if let sv = scroller {
+                sv.contentView.scroll(to: NSPoint(x: 0, y: offset))
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+            let above = offset > 0.5, below = offset < maxOffset - 0.5
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { edges.moreAbove = above; edges.moreBelow = below }
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            guard var img = rep.cgImage else { return nil }
+            // The live scroll view fades its ends with a Core Animation mask, which cacheDisplay doesn't draw.
+            if (above || below), let v = frames["#viewport"], let faded = Self.fade(img, viewport: v, size: host.bounds.size, above: above, below: below) { img = faded }
+            return Picture(image: img, frames: frames)
+        }
+
+        /// The same fade as ShelfController.fadeEnds, drawn into a picture.
+        static func fade(_ img: CGImage, viewport v: CGRect, size: CGSize, above: Bool, below: Bool) -> CGImage? {
+            let s = CGFloat(img.width) / max(size.width, 1), w = img.width, h = img.height
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: img.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.setBlendMode(.destinationOut)
+            let band = ScrollEdges.band * s
+            // CG's y goes up: the top of the content is at the height of the image.
+            let top = CGFloat(h) - v.minY * s, bottom = CGFloat(h) - v.maxY * s
+            let x0 = v.minX * s, x1 = v.maxX * s
+            guard let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [NSColor.black.cgColor, NSColor.black.withAlphaComponent(0).cgColor] as CFArray, locations: [0, 1]) else { return nil }
+            if above {
+                ctx.saveGState(); ctx.clip(to: CGRect(x: x0, y: top - band, width: x1 - x0, height: band))
+                ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: top), end: CGPoint(x: 0, y: top - band), options: [])
+                ctx.restoreGState()
+            }
+            if below {
+                ctx.saveGState(); ctx.clip(to: CGRect(x: x0, y: bottom, width: x1 - x0, height: band))
+                ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: bottom), end: CGPoint(x: 0, y: bottom + band), options: [])
+                ctx.restoreGState()
+            }
+            return ctx.makeImage()
+        }
+    }
+    private lazy var copies = (old: OffscreenCopy(), new: OffscreenCopy())
+
+    private var prepGeneration = 0
+    private var prepWaiters: [() -> Void] = []
+
+    /// Gets the other layout ready in five short steps, one per run-loop turn (measure, lay out each copy, picture
+    /// each copy: 5–50 ms each instead of 60–100 ms at once), then runs whatever waits for it.
+    private func prepareLayoutSwitch(then: (() -> Void)? = nil) {
+        let current = Settings.shared.layout
+        let other: ShelfLayout = current == .grid ? .list : .grid
+        guard model.open, !closing else { return }
+        if let p = prepared, preparedValid(p, for: other) {
+            if p.new != nil { then?() } else if let then { prepWaiters.append(then) }
+            return
+        }
+        if let then { prepWaiters.append(then) }
+        prepGeneration += 1
+        let generation = prepGeneration, query = model.query, offset = model.scrollOffset, selected = model.selectedID
+        let look = window.effectiveAppearance
+        var size = CGSize.zero
+        let steps: [() -> Void] = [
+            { size = self.measure(other); self.prepared = PreparedLayout(layout: other, query: query, size: size, oldOffset: offset) },
+            { self.copies.old.load(self.content(layout: current, size: self.model.contentSize).id(generation), size: self.model.contentSize, appearance: look) },
+            { self.copies.new.load(self.content(layout: other, size: size).id(generation), size: size, appearance: look) },
+            // Frames arrive once SwiftUI has run the copies' onAppear handlers: by now, a turn later.
+            { self.prepared?.old = self.copies.old.picture(offset: offset) },
+            {
+                // Keep the anchor item where it is in view: the selected one if in view, else the first in view.
+                let oldRaw = self.copies.old.frames, newRaw = self.copies.new.frames
+                let anchor = self.anchorItem(raw: oldRaw, offset: offset, selected: selected)
+                var newOffset: CGFloat = 0
+                if let a = anchor, let fo = oldRaw[a], let fn = newRaw[a] {
+                    newOffset = min(max(0, fn.minY - (fo.minY - offset)), self.copies.new.maxOffset)
+                }
+                self.prepared?.anchor = anchor
+                self.prepared?.anchorMatters = self.copies.new.maxOffset > 0.5
+                self.prepared?.newOffset = newOffset
+                self.prepared?.new = self.copies.new.picture(offset: newOffset)
+            },
+        ]
+        func run(_ k: Int) {
+            guard generation == prepGeneration, model.open, !closing, Settings.shared.layout == current, model.query == query,
+                  abs(model.scrollOffset - offset) < 0.5 else { return }
+            let t = CACurrentMediaTime()
+            steps[k]()
+            if exp["AM_TIMING"] != nil { FileHandle.standardError.write(String(format: "prepare step %d: %.1f ms at %.3f\n", k, (CACurrentMediaTime() - t) * 1000, t).data(using: .utf8)!) }
+            // The next step after a frame's worth of time: queued at once, the steps ran back to back as one block
+            // (the run loop commits drawing only when it is about to wait).
+            if k + 1 < steps.count { DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { run(k + 1) } } else {
+                let waiters = prepWaiters; prepWaiters = []
+                waiters.forEach { $0() }
+            }
+        }
+        run(0)
+    }
+
+    /// A prepared change still fits what is on screen: same search, same scroll position, same anchor.
+    private func preparedValid(_ p: PreparedLayout, for layout: ShelfLayout) -> Bool {
+        p.layout == layout && p.query == model.query && abs(p.oldOffset - model.scrollOffset) < 0.5
+            && (p.new == nil || !p.anchorMatters || p.anchor == anchorItem(raw: model.selection.frames, offset: model.scrollOffset, selected: model.selectedID))
+    }
+
+    /// The item a layout change keeps in place: the selected one if it is in view, else the first one in view.
+    private func anchorItem(raw: [String: CGRect], offset: CGFloat, selected: String?) -> String? {
+        guard let v = raw["#viewport"] else { return selected }
+        let inView: (CGRect) -> Bool = { f in f.maxY - offset > 0 && f.minY - offset < v.height }
+        if let s = selected, let f = raw[s], inView(f) { return s }
+        return raw.filter { !$0.key.hasPrefix("#") && !$0.key.hasPrefix("~") && inView($0.value) }.min { $0.value.minY < $1.value.minY || ($0.value.minY == $1.value.minY && $0.value.minX < $1.value.minX) }?.key
+    }
+
+    /// Gets the other layout ready while nothing happens (pointer resting, no typing, nothing animating), so a
+    /// switch by ⌘1 / ⌘2, or a click from a pointer that didn't pass near the toggle, starts at once too.
+    private var lastPointerMove: CFTimeInterval = 0
+    /// Arrow keys moving the selection count as activity too.
+    private var lastSelectionChange: CFTimeInterval = 0
+    private func prepareWhenIdle() {
+        guard exp["AM_NO_IDLE_PREP"] == nil, model.open, !closing, transitionLayer == nil, Settings.shared.effectiveAnimation == .full,
+              Date().timeIntervalSince(openedAt) > 0.8, Date().timeIntervalSince(model.lastTyped) > 0.4,
+              CACurrentMediaTime() - lastPointerMove > 0.2, CACurrentMediaTime() - lastScroll > 0.2,
+              CACurrentMediaTime() - lastSelectionChange > 0.4, prepWaiters.isEmpty else { return }
+        let other: ShelfLayout = Settings.shared.layout == .grid ? .list : .grid
+        if let p = prepared, preparedValid(p, for: other) { return }
+        prepareLayoutSwitch()
     }
 
     func show(byHover: Bool) {
@@ -244,6 +455,7 @@ final class ShelfController: NSObject {
         marks.append(("enumerate", CACurrentMediaTime()))
         model.keys = []
         model.selectedID = nil
+        prepared = nil
         model.iconSnapshot = DemoContent.enabled ? DemoContent.icons(for: model.items) : Dictionary(model.items.compactMap { i in
             (IconCache.shared.cached(i) ?? IconCache.fallback(i)).map { (i.id, $0) } }, uniquingKeysWith: { a, _ in a })
         openedByHover = byHover
@@ -296,6 +508,10 @@ final class ShelfController: NSObject {
         if !byHover { window.makeKey() }
         marks.append(("orderFront", CACurrentMediaTime()))
         lastShowLatency = Date().timeIntervalSince(t0)
+        // A new content view: a new scroll view, at the top.
+        scroller = nil
+        model.scrollOffset = 0
+        DispatchQueue.main.async { [weak self] in self?.attachScroller() }
         openedAt = Date()
 
         switch Settings.shared.effectiveAnimation {
@@ -433,7 +649,10 @@ final class ShelfController: NSObject {
 
     func close(animated: Bool, picked: Bool = false) {
         guard model.open || window.isVisible else { return }
+        keptOpenForTest = false
+        edgeTimer?.invalidate(); edgeTimer = nil
         removeMonitors()
+        endLayoutTransition()
         model.open = false
         model.actionsFor = nil
         if !picked {
@@ -468,48 +687,322 @@ final class ShelfController: NSObject {
     /// Search / settings changed while open: re-measure and glide the outline to the new size.
     private var openedAt = Date.distantPast
 
-    private func relayout(animated: Bool) {
-        guard model.open, !closing, screen != nil else { return }
+    /// Re-measures the content and springs the outline to the new size. Returns how far the window's own
+    /// coordinates moved (it grows sideways from its middle, so what stays put on screen shifts by this much).
+    @discardableResult
+    private func relayout(animated: Bool, prepared: CGSize? = nil, moveHost: Bool = true) -> CGFloat {
+        guard model.open, !closing, screen != nil else { return 0 }
         // Only settings changes get here. Search keeps the frame the shelf opened with.
-        model.lockedSize = nil
-        let cs = measure()
-        model.lockedSize = cs
-        guard cs != model.contentSize else { return }
-        model.contentSize = cs
+        let cs: CGSize
+        if let prepared {
+            // A layout change made ready ahead: the content's published sizes change later, with the layout
+            // (changed here they re-render the old layout inside the commit of the flight).
+            cs = prepared
+        } else {
+            model.lockedSize = nil
+            cs = measure()
+            model.lockedSize = cs
+            guard cs != model.contentSize else { return 0 }
+            model.contentSize = cs
+        }
         bodyW = cs.width
         bodyBottom = model.glass ? neckH + cs.height : cs.height
-        // Grow the window if needed (rare: e.g. labels turned on while open). Shrinking keeps the window.
+        // Where the outline is now; it springs from there.
+        var froms = Dictionary(uniqueKeysWithValues: shapeLayers.map { (ObjectIdentifier($0), $0.presentation()?.path ?? $0.path) })
+        // Grow the window if needed (e.g. grid → list, or labels turned on while open). Shrinking keeps the window.
+        var dx: CGFloat = 0
         let needW = max(bodyW, neckW) + 2 * margin, needH = bodyBottom + margin
         if needW > root.bounds.width || needH > root.bounds.height {
             let w = max(needW, root.bounds.width), h = max(needH, root.bounds.height)
+            dx = (w - root.bounds.width) / 2
             let f = window.frame
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             window.setFrame(NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h), display: false)
             root.frame = NSRect(origin: .zero, size: NSSize(width: w, height: h))
             glass.frame = root.bounds
-        clip.frame = root.bounds; contentMask.frame = clip.bounds
-            for l in shapeLayers { l.removeAllAnimations(); l.path = openPath(); if l === fill { l.shadowPath = l.path } }
+            clip.frame = root.bounds; contentMask.frame = clip.bounds
+            // The outline stays where it is on screen: same path, shifted into the wider window.
+            var t = CGAffineTransform(translationX: dx, y: 0)
+            for l in shapeLayers {
+                let p = froms[ObjectIdentifier(l)]??.copy(using: &t)
+                froms[ObjectIdentifier(l)] = p
+                l.removeAllAnimations(); l.path = p ?? openPath(); if l === fill { l.shadowPath = l.path }
+            }
+            transitionLayer?.frame = clip.bounds
+            CATransaction.commit()
         }
-        host.frame = NSRect(x: cx - cs.width / 2, y: model.glass ? neckH : 0, width: cs.width, height: cs.height)
+        if moveHost { host.frame = NSRect(x: cx - cs.width / 2, y: model.glass ? neckH : 0, width: cs.width, height: cs.height) }
         let to = openPath()
         guard Settings.shared.effectiveAnimation == .full else {
             for l in shapeLayers { CATransaction.begin(); CATransaction.setDisableActions(true); l.path = to; if l === fill { l.shadowPath = to }; CATransaction.commit() }
-            return
+            return dx
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for l in shapeLayers {
-            let from = l.presentation()?.path ?? l.path ?? to
+            let from = froms[ObjectIdentifier(l)] ?? l.path ?? to
             l.path = to
             if l === fill { l.shadowPath = to }
             for k in (l === fill ? ["path", "shadowPath"] : ["path"]) {
                 let sp = CASpringAnimation(keyPath: k)
-                sp.stiffness = 420; sp.damping = 34
+                sp.stiffness = Self.springStiffness; sp.damping = Self.springDamping
                 sp.duration = sp.settlingDuration
                 sp.fromValue = from; sp.toValue = to
                 l.add(sp, forKey: k)
             }
         }
         CATransaction.commit()
+        DispatchQueue.main.async { [weak self] in self?.attachScroller() }
+        return dx
+    }
+
+    /// The spring of every size change of the open shelf, shared by the outline and the items when the layout changes.
+    private static let springStiffness: CGFloat = 420, springDamping: CGFloat = 34
+
+    // MARK: Switching between grid and list while open
+
+    /// The picture over the content while the layout changes (see switchLayout).
+    private var transitionLayer: CALayer?
+    private var transitionToken = 0
+    /// The layout change made here relayouts itself; the settings observer must not do it again mid-flight.
+    private var skipSettingsRelayout = false
+
+    /// Items a layout shows right now: while searching, the grid keeps the misses (dimmed) and the list leaves them out.
+    private func shownIDs(_ layout: ShelfLayout) -> [String] {
+        layout == .grid ? model.sections.flatMap(\.items).map(\.id) : model.flat.map(\.id)
+    }
+
+    /// Grid ⇄ list from the shelf itself (header toggle, ⌘1 / ⌘2), animated like one movement: each item flies
+    /// from where it is to where the other layout puts it while the outline springs to the new size, all on the
+    /// render server (the FLIP technique: First, Last, Invert, Play).
+    /// - Last is ready ahead (prepareLayoutSwitch): the other layout's size, picture and frames.
+    /// - First, at the click: the frames on screen and a picture of the content, which covers it from now on.
+    /// - Play: per item, its old and new picture travel together and cross-fade; the header, section titles and
+    ///   footer slide; the selection highlight travels on its own layer; the rest of the old picture fades at once.
+    ///   The animations are committed before the live content is told to change, so SwiftUI's work on the new
+    ///   layout (under the cover, hidden) happens while they run; the live content fades in as they land.
+    func switchLayout(to layout: ShelfLayout) {
+        let st = Settings.shared
+        guard st.layout != layout else { return }
+        openedByHover = false   // working with the shelf on purpose: don't close when the pointer drifts off
+        // Only when there is a card: setting a published value re-renders the content, and that render would
+        // run inside the commit of the flight below (20–40 ms before anything moves).
+        if model.actionsFor != nil { model.actionsFor = nil }
+        guard model.open, !closing, st.effectiveAnimation == .full, host.layer != nil else { prepared = nil; st.layout = layout; return }
+        guard let prep = prepared, preparedValid(prep, for: layout), let first = prep.old, let last = prep.new else {
+            // Not ready (⌘1 / ⌘2, or a click faster than the pointer's approach): get ready, then go.
+            prepareLayoutSwitch { [weak self] in self?.switchLayout(to: layout) }
+            return
+        }
+        var marks: [(String, CFTimeInterval)] = [("start", CACurrentMediaTime())]
+        func mark(_ n: String) { marks.append((n, CACurrentMediaTime())) }
+        endLayoutTransition()
+        prepared = nil
+        // Frames in the shelf content's space, scrolled as in each picture.
+        let oldFrames = ShelfModel.contentSpace(first.frames, offset: prep.oldOffset), oldIDs = shownIDs(st.layout), oldHost = host.frame, oldList = st.layout == .list
+        let newFrames = ShelfModel.contentSpace(last.frames, offset: prep.newOffset)
+        let hl = model.selectedID.flatMap { oldFrames[$0] }.map { SelectionHighlight.area($0, list: oldList) }
+        let oldShot = first, newShot = last
+        if exp["AM_KEEP_PICTURES"] != nil { lastLayoutPictures = (oldShot.image, newShot.image) }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let cover = CALayer()
+        cover.frame = clip.bounds
+        let old = CALayer()
+        old.frame = oldHost
+        old.contents = oldShot.contents
+        old.contentsGravity = .resize
+        cover.addSublayer(old)
+        clip.layer?.addSublayer(cover)
+        transitionLayer = cover
+        host.layer?.removeAllAnimations()
+        host.layer?.opacity = 0
+        // The outline springs to the new size (the window may grow; the cover is shifted along with it).
+        // The live content keeps its frame until the flight is handed over: resizing it here made the commit
+        // lay out the old layout at the new size (20 ms) before anything could move.
+        let dx = relayout(animated: true, prepared: prep.size, moveHost: false)
+        mark("relayout")
+        let newHost = NSRect(x: cx - prep.size.width / 2, y: model.glass ? neckH : 0, width: prep.size.width, height: prep.size.height)
+        let oldHostNow = oldHost.offsetBy(dx: dx, dy: 0)
+        old.frame = oldHostNow
+        play(cover: cover, oldShot: oldShot, oldHost: oldHostNow, oldFrames: oldFrames, oldIDs: oldIDs,
+             oldViewport: first.frames["#viewport"], newViewport: last.frames["#viewport"],
+             newShot: newShot, newHost: newHost, newFrames: newFrames, newList: layout == .list, highlight: hl)
+        mark("play")
+        CATransaction.commit()
+        CATransaction.flush()   // the flight is on the render server before SwiftUI starts on the new layout
+        mark("flight committed")
+
+        host.frame = newHost
+        model.lockedSize = prep.size
+        model.contentSize = prep.size
+        // The live highlight waits under the cover (it would glide from the old place); the flying one stands in.
+        model.selection.hidden = true
+        // Item frames of the old layout go (the new item views report theirs as they appear); the header,
+        // section titles and footer stay the same views and report only when they move.
+        for k in model.selection.frames.keys where !k.hasPrefix("#") && !k.hasPrefix("~") { model.selection.frames[k] = nil }
+        skipSettingsRelayout = true
+        st.layout = layout
+        transitionToken += 1
+        let token = transitionToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, token == self.transitionToken else { return }
+            self.host.layoutSubtreeIfNeeded()
+            // Scrolled as in the picture it lands on.
+            self.attachScroller()
+            self.scroll(to: prep.newOffset, animated: false)
+            mark("new layout laid out")
+            // The live content fades in once the pictures are within a few points of their place (the spring has
+            // 1.5 % of the way left at 0.2 s); faded in earlier, its items showed beside the still-flying ones.
+            if let l = self.host.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                l.opacity = 1
+                let a = CABasicAnimation(keyPath: "opacity")
+                a.fromValue = 0; a.toValue = 1
+                a.beginTime = l.convertTime(CACurrentMediaTime(), from: nil) + max(0, Self.liveFadeIn - (CACurrentMediaTime() - marks[0].1))
+                a.duration = 0.1
+                a.fillMode = .backwards
+                l.add(a, forKey: "fade")
+                CATransaction.commit()
+            }
+            if self.exp["AM_TIMING"] != nil {
+                var line = "layout switch:"
+                for i in 1..<marks.count { line += String(format: " %@ %.1f ms ·", marks[i].0, (marks[i].1 - marks[i - 1].1) * 1000) }
+                FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
+            }
+        }
+        // The pictures go once the live content is in and they are within a point or so of their place.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.liveFadeIn + 0.16) { [weak self] in
+            guard let self, token == self.transitionToken else { return }
+            // Judge for tests: the copy laid out ahead must have put everything where the live content did.
+            self.preparedFramesMismatchForTest = last.frames.filter { k, f in
+                guard let g = self.model.selection.frames[k] else { return true }
+                return abs(f.minX - g.minX) > 0.5 || abs(f.minY - g.minY) > 0.5 || abs(f.width - g.width) > 0.5 || abs(f.height - g.height) > 0.5
+            }.count
+            if self.exp["AM_TIMING"] != nil {
+                for (k, f) in last.frames { let g = self.model.selection.frames[k]; if g != f { FileHandle.standardError.write("   prepared \(k) \(f) live \(String(describing: g))\n".data(using: .utf8)!) } }
+            }
+            self.endLayoutTransition()
+        }
+    }
+
+    /// How long the springs of a size change take to settle.
+    /// When the live content starts to fade in over the flying pictures (from the click).
+    private static let liveFadeIn: CFTimeInterval = 0.2
+    private static let settle: CFTimeInterval = {
+        let a = CASpringAnimation(keyPath: "position")
+        a.stiffness = springStiffness; a.damping = springDamping
+        return a.settlingDuration
+    }()
+
+    private func play(cover: CALayer, oldShot: Picture, oldHost: CGRect, oldFrames: [String: CGRect], oldIDs: [String],
+                      oldViewport: CGRect?, newViewport: CGRect?,
+                      newShot: Picture, newHost: CGRect, newFrames: [String: CGRect], newList: Bool, highlight: CGRect?) {
+        let settle = Self.settle
+        /// A part of a picture: the whole picture shown through a window onto it, so every flying piece shares one
+        /// image and the render server receives each picture once (separate crops took 15–25 ms to hand over).
+        func crop(_ pic: Picture, _ r: CGRect, _ hostSize: CGSize) -> (Any, CGRect)? {
+            guard hostSize.width > 0, hostSize.height > 0, r.width > 0, r.height > 0 else { return nil }
+            let unit = CGRect(x: r.minX / hostSize.width, y: r.minY / hostSize.height, width: r.width / hostSize.width, height: r.height / hostSize.height)
+            return (pic.contents, unit)   // top-left origin, like the picture
+        }
+        func spring(_ key: String, _ from: Any, _ to: Any) -> CASpringAnimation {
+            let a = CASpringAnimation(keyPath: key)
+            a.stiffness = Self.springStiffness; a.damping = Self.springDamping
+            a.duration = a.settlingDuration
+            a.fromValue = from; a.toValue = to
+            return a
+        }
+        func fade(_ l: CALayer, from: Float, to: Float, delay: CFTimeInterval, duration: CFTimeInterval) {
+            l.opacity = to
+            let a = CABasicAnimation(keyPath: "opacity")
+            a.fromValue = from; a.toValue = to
+            a.beginTime = CACurrentMediaTime() + delay; a.duration = duration
+            a.fillMode = .backwards
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            l.add(a, forKey: "fade")
+        }
+        /// Flies a picture from frame a to frame b; `own` keeps its own size (a picture of a header doesn't stretch).
+        func move(_ l: CALayer, from a: CGRect, to b: CGRect, own: CGSize? = nil) {
+            if let own { l.bounds.size = own } else { l.frame = b }
+            l.position = CGPoint(x: b.midX, y: b.midY)
+            l.add(spring("position", NSValue(point: CGPoint(x: a.midX, y: a.midY)), NSValue(point: CGPoint(x: b.midX, y: b.midY))), forKey: "position")
+            if own == nil { l.add(spring("bounds.size", NSValue(size: a.size), NSValue(size: b.size)), forKey: "size") }
+        }
+        func pair(_ ia: (Any, CGRect), _ a: CGRect, _ ib: (Any, CGRect), _ b: CGRect, slide: Bool) {
+            let lo = CALayer(), ln = CALayer()
+            for (l, img, size) in [(lo, ia, a.size), (ln, ib, b.size)] as [(CALayer, (Any, CGRect), CGSize)] {
+                l.contents = img.0
+                l.contentsRect = img.1
+                l.contentsGravity = .resize
+                cover.addSublayer(l)
+                move(l, from: a, to: b, own: slide ? size : nil)
+            }
+            // The new picture comes in on top before the old one goes, so the pair never looks faint mid-way.
+            if slide {
+                fade(ln, from: 0, to: 1, delay: 0, duration: 0.1)
+                fade(lo, from: 1, to: 0, delay: 0.05, duration: 0.1)
+            } else {
+                fade(ln, from: 0, to: 1, delay: 0, duration: settle * 0.25)
+                fade(lo, from: 1, to: 0, delay: settle * 0.15, duration: settle * 0.2)
+            }
+        }
+        // The rest of the old content (names, badges) gets out of the way.
+        if let old = cover.sublayers?.first { fade(old, from: 1, to: 0, delay: 0, duration: 0.06) }
+        // Only what is in view at both ends flies, cut to the scrolling area (the rest leaves with the old picture,
+        // or comes with the live content).
+        func inView(_ f: CGRect, _ v: CGRect?) -> CGRect? {
+            guard let v else { return f }
+            let r = f.intersection(v)
+            return r.isNull || r.height < 1 ? nil : r
+        }
+        // The highlight travels on its own.
+        if let a0 = highlight, let id = model.selectedID, let f = newFrames[id],
+           let a = inView(a0, oldViewport), let b = inView(SelectionHighlight.area(f, list: newList), newViewport) {
+            let h = CALayer()
+            h.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.3).cgColor
+            h.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+            h.borderWidth = 1.5
+            h.cornerRadius = newList ? 10 : 12
+            h.cornerCurve = .continuous
+            cover.addSublayer(h)
+            move(h, from: a.offsetBy(dx: oldHost.minX, dy: oldHost.minY), to: b.offsetBy(dx: newHost.minX, dy: newHost.minY))
+        }
+        // Each item shown in both layouts.
+        let newSet = Set(newList ? model.flat.map(\.id) : model.sections.flatMap(\.items).map(\.id))
+        for id in oldIDs where newSet.contains(id) {
+            guard let fa = oldFrames[id].flatMap({ inView($0, oldViewport) }), let fb = newFrames[id].flatMap({ inView($0, newViewport) }),
+                  let ia = crop(oldShot, fa, oldHost.size), let ib = crop(newShot, fb, newHost.size) else { continue }
+            pair(ia, fa.offsetBy(dx: oldHost.minX, dy: oldHost.minY), ib, fb.offsetBy(dx: newHost.minX, dy: newHost.minY), slide: false)
+        }
+        // The header, section titles and footer are in both layouts: they slide to their new place, keeping their size.
+        for (id, f) in oldFrames where (id.hasPrefix("#") || id.hasPrefix("~")) && id != "#toggle" && id != "#viewport" {
+            let scrolled = id.hasPrefix("~")
+            guard let fa = scrolled ? inView(f, oldViewport) : f, let g = newFrames[id], let fb = scrolled ? inView(g, newViewport) : g,
+                  let ia = crop(oldShot, fa, oldHost.size), let ib = crop(newShot, fb, newHost.size) else { continue }
+            pair(ia, fa.offsetBy(dx: oldHost.minX, dy: oldHost.minY), ib, fb.offsetBy(dx: newHost.minX, dy: newHost.minY), slide: true)
+        }
+    }
+
+    /// Ends a layout change at once: the live content and its highlight are back, the pictures go.
+    private func endLayoutTransition() {
+        guard let cover = transitionLayer else { return }
+        transitionToken += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cover.removeFromSuperlayer()
+        if !closing { host.layer?.removeAnimation(forKey: "fade"); host.layer?.opacity = 1 }
+        CATransaction.commit()
+        transitionLayer = nil
+        hideHighlight(false)
+    }
+
+    private func hideHighlight(_ hide: Bool) {
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) { model.selection.hidden = hide }
     }
 
     private func hideWindow() {
@@ -532,11 +1025,14 @@ final class ShelfController: NSObject {
     /// Tests: the size the shelf was laid out for vs. what its content actually needs right now.
     var sizeCheck: (laidOut: CGSize, actual: CGSize) {
         // Independent judge: a brand-new hosting view of the same content (same frozen icons).
-        (model.contentSize, NSHostingView(rootView: content()).fittingSize)
+        // (Measured for the layout explicitly, so that the locked size doesn't answer for it.)
+        (model.contentSize, fit(NSHostingView(rootView: content(layout: Settings.shared.layout).environment(\.recordsFrames, false)).fittingSize))
     }
 
     /// Test hook: keep a hover-opened shelf open, and read what the render server is drawing.
-    func keepOpenForTest() { openedByHover = false }
+    func keepOpenForTest() { openedByHover = false; keptOpenForTest = true }
+    /// Tests: clicks elsewhere (someone using the Mac during a measurement) don't close the shelf either.
+    private var keptOpenForTest = false
     var presentedOutline: CGRect {
         let l = model.glass ? glassMask : fill
         return (l.presentation()?.path ?? l.path)?.boundingBoxOfPath ?? .zero
@@ -637,6 +1133,8 @@ final class ShelfController: NSObject {
     /// The item a click at `p` (content coordinates, top-left origin) is on. In the list the recorded frame is the icon's:
     /// a row is the whole width at its height. In the grid it is the whole tile. The nearest one wins.
     func item(at p: CGPoint) -> String? {
+        // Only in the scrolling area: what is scrolled out of it can't be pointed at.
+        if let v = model.viewport, p.y < v.minY || p.y > v.maxY { return nil }
         let shown = Set(model.flat.map(\.id))
         let list = Settings.shared.layout == .list
         let hits = model.itemFrames.filter { k, f in
@@ -652,6 +1150,90 @@ final class ShelfController: NSObject {
 
     var itemFramesForTest: [String: CGRect] { model.itemFrames }
     var flatForTest: [MenuExtra] { model.flat }
+    var layoutTransitionActiveForTest: Bool { transitionLayer != nil }
+    func prepareLayoutSwitchForTest() { prepareLayoutSwitch() }
+    // Tests: scrolling.
+    var scrollOffsetForTest: CGFloat { scrollOffset }
+    var maxScrollOffsetForTest: CGFloat { maxScrollOffset }
+    var maxContentHeightForTest: CGFloat { maxContentHeight }
+    func scrollForTest(to offset: CGFloat) { attachScroller(); scroll(to: offset, animated: false) }
+    func moveSelectionForTest(_ delta: Int) { model.move(delta); reveal(model.selectedID) }
+    /// The scrolling area on screen (CG coordinates, top-left origin).
+    var viewportScreenRectForTest: CGRect? {
+        guard let v = model.viewport else { return nil }
+        let c = contentScreenRectForTest
+        return v.offsetBy(dx: c.minX, dy: c.minY)
+    }
+    /// The selected item's highlighted area and the scrolling area, in the content's space.
+    var selectedAreaForTest: (area: CGRect, viewport: CGRect)? {
+        guard let id = model.selectedID, let f = model.itemFrames[id], let v = model.viewport else { return nil }
+        return (SelectionHighlight.area(f, list: Settings.shared.layout == .list), v)
+    }
+    /// The item a pointer at this screen point (CG coordinates) would select.
+    func itemUnderForTest(_ p: CGPoint) -> String? {
+        let h = NSScreen.screens[0].frame.maxY
+        return hoverItem(at: contentPoint(NSPoint(x: p.x, y: h - p.y)))
+    }
+    var anchorForTest: String? { anchorItem(raw: model.selection.frames, offset: model.scrollOffset, selected: model.selectedID) }
+    /// Where an item is, relative to the top of the scrolling area.
+    func viewportYForTest(_ id: String) -> CGFloat? {
+        guard let f = model.itemFrames[id], let v = model.viewport else { return nil }
+        return f.minY - v.minY
+    }
+    /// Recording: make the window of the (still closed) shelf big enough for both layouts, so that a capture of the
+    /// window keeps one size while the layout changes (a window that grows is scaled into the capture).
+    func fitWindowToBothLayoutsForTest() {
+        let other: ShelfLayout = Settings.shared.layout == .grid ? .list : .grid
+        let o = measure(other)
+        let w = max(bodyW, o.width, neckW) + 2 * margin, h = max(bodyBottom, (model.glass ? neckH : 0) + o.height) + margin
+        guard w > root.bounds.width || h > root.bounds.height else { return }
+        let W = max(w, root.bounds.width), H = max(h, root.bounds.height), f = window.frame
+        window.setFrame(NSRect(x: f.midX - W / 2, y: f.maxY - H, width: W, height: H), display: false)
+        root.frame = NSRect(origin: .zero, size: NSSize(width: W, height: H))
+        glass.frame = root.bounds
+        clip.frame = root.bounds; contentMask.frame = clip.bounds
+        host.frame = NSRect(x: cx - model.contentSize.width / 2, y: model.glass ? neckH : 0, width: model.contentSize.width, height: model.contentSize.height)
+        setShape(closedPath())
+        host.layer?.opacity = 0
+    }
+    /// Tests: is the other layout ready (pictures made)?
+    var layoutSwitchReadyForTest: Bool { prepared?.new != nil && prepared?.query == model.query && prepared?.layout != Settings.shared.layout }
+    /// Tests: hide or show the live selection highlight.
+    func hideHighlightForTest(_ hide: Bool) { hideHighlight(hide) }
+    /// Tests: the prepared picture of the current layout put in place of the live content, exactly as a layout change
+    /// starts (true), or the live content back (false). The two on screen should look the same.
+    private var testCover: CALayer?
+    func showPreparedPictureForTest(_ on: Bool) -> Bool {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        if on {
+            guard let pic = prepared?.old else { return false }
+            let cover = CALayer()
+            cover.frame = clip.bounds
+            let l = CALayer()
+            l.frame = host.frame
+            l.contents = pic.contents
+            l.contentsGravity = .resize
+            cover.addSublayer(l)
+            clip.layer?.addSublayer(cover)
+            testCover = cover
+            host.layer?.opacity = 0
+        } else {
+            testCover?.removeFromSuperlayer(); testCover = nil
+            host.layer?.opacity = 1
+        }
+        return true
+    }
+    /// Tests: the live content's rect on screen (CG coordinates, top-left origin).
+    var contentScreenRectForTest: CGRect {
+        let wf = window.frame, h = NSScreen.screens[0].frame.maxY
+        return CGRect(x: wf.minX + host.frame.minX, y: h - wf.maxY + host.frame.minY, width: host.frame.width, height: host.frame.height)
+    }
+    /// Tests: how many item frames of the prepared layout differ from where the live content put them.
+    var preparedFramesMismatchForTest: Int?
+    /// Tests: keep the pictures of the next layout change (old, new) to look at.
+    var lastLayoutPictures: (CGImage, CGImage)?
     /// An item's icon (list) or tile (grid) on screen, AppKit coordinates, from the frame in the content's own space.
     func tileScreenRectForTest(_ id: String) -> NSRect? { model.items.first { $0.id == id }.flatMap(tileScreenRect) }
     var geometryForTest: String {
@@ -664,9 +1246,148 @@ final class ShelfController: NSObject {
     /// some never (measured with --hover-bench, also with plain AppKit tracking areas). A late "entered" also moved the
     /// highlight back to a row the pointer had already left.
     private func pointerMoved() {
+        lastPointerMove = CACurrentMediaTime()
         guard model.open, !closing, model.actionsFor == nil else { return }
-        let m = NSEvent.mouseLocation, wf = window.frame
-        let p = CGPoint(x: m.x - wf.minX - host.frame.minX, y: (wf.maxY - m.y) - host.frame.minY)
+        if scroller == nil { attachScroller() }
+        let p = contentPoint(NSEvent.mouseLocation)
+        selectUnderPointer()
+        if prepared?.query != model.query || prepared?.layout == Settings.shared.layout, let t = model.itemFrames["#toggle"], t.insetBy(dx: -40, dy: -24).contains(p) { prepareLayoutSwitch() }
+    }
+
+    // MARK: Scrolling
+
+    /// The scroll view SwiftUI made for the items (an NSScrollView under the hosting view).
+    static func findScrollView(_ v: NSView) -> NSScrollView? {
+        if let s = v as? NSScrollView { return s }
+        for sub in v.subviews { if let s = findScrollView(sub) { return s } }
+        return nil
+    }
+    private weak var scroller: NSScrollView?
+    private var scrollObserver: NSObjectProtocol?
+    private var lastScroll: CFTimeInterval = 0
+
+    /// Follows the items' scroll view: its position goes to the model (for hit-testing and frames), and scrolling
+    /// re-selects the item under a resting pointer, closes an action card and updates the ends' fades.
+    private func attachScroller() {
+        guard let sv = Self.findScrollView(host) else { return }
+        if sv !== scroller {
+            if let o = scrollObserver { NotificationCenter.default.removeObserver(o) }
+            scroller = sv
+            sv.contentView.postsBoundsChangedNotifications = true
+            scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView,
+                                                                    queue: .main) { [weak self] _ in self?.scrolled() }
+        }
+        scrolled(user: false)
+    }
+
+    /// The scroll position, from the top of the items.
+    private var scrollOffset: CGFloat {
+        guard let sv = scroller, let doc = sv.documentView else { return 0 }
+        let b = sv.contentView.bounds
+        return doc.isFlipped ? b.minY : doc.frame.height - b.maxY
+    }
+    private var maxScrollOffset: CGFloat {
+        guard let sv = scroller, let doc = sv.documentView else { return 0 }
+        return max(0, doc.frame.height - sv.contentView.bounds.height)
+    }
+
+    private func scroll(to offset: CGFloat, animated: Bool) {
+        guard let sv = scroller, let doc = sv.documentView else { return }
+        let o = min(max(0, offset), maxScrollOffset)
+        let y = doc.isFlipped ? o : doc.frame.height - sv.contentView.bounds.height - o
+        if animated && Settings.shared.effectiveAnimation != .off {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                sv.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: y))
+            }
+        } else {
+            sv.contentView.scroll(to: NSPoint(x: 0, y: y))
+        }
+        sv.reflectScrolledClipView(sv.contentView)
+    }
+
+    private func scrolled(user: Bool = true) {
+        let o = scrollOffset
+        if user { lastScroll = CACurrentMediaTime() }
+        guard abs(o - model.scrollOffset) > 0.01 || !user else { return }
+        model.scrollOffset = o
+        if user, model.actionsFor != nil { model.actionsFor = nil }   // it pointed at where the item was
+        let above = o > 0.5, below = o < maxScrollOffset - 0.5
+        if model.selection.moreAbove != above || model.selection.moreBelow != below || !user {
+            if model.selection.moreAbove != above { model.selection.moreAbove = above }
+            if model.selection.moreBelow != below { model.selection.moreBelow = below }
+            fadeEnds(above: above, below: below)
+        }
+        if user { selectUnderPointer() }
+    }
+
+    /// The items fade out at an end that has more past it: a gradient mask on the scroll view, only while needed.
+    private func fadeEnds(above: Bool, below: Bool) {
+        guard let sv = scroller else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard above || below else { sv.layer?.mask = nil; return }
+        sv.wantsLayer = true
+        let g = (sv.layer?.mask as? CAGradientLayer) ?? CAGradientLayer()
+        g.frame = sv.bounds
+        let h = max(sv.bounds.height, 1), band = ScrollEdges.band / h
+        let solid = NSColor.black.cgColor, clear = NSColor.clear.cgColor
+        // From the top of the area (the layer may be flipped; the start point follows its geometry).
+        let top = sv.layer?.isGeometryFlipped == true || sv.isFlipped
+        g.startPoint = CGPoint(x: 0.5, y: top ? 0 : 1); g.endPoint = CGPoint(x: 0.5, y: top ? 1 : 0)
+        g.colors = [above ? clear : solid, solid, solid, below ? clear : solid]
+        g.locations = [0, NSNumber(value: Double(band)), NSNumber(value: Double(1 - band)), 1]
+        sv.layer?.mask = g
+    }
+
+    /// Keyboard moves: scroll the selected item into view (with a little room).
+    private func reveal(_ id: String?) {
+        guard let id, let v = model.viewport, let raw = model.selection.frames[id] else { return }
+        let f = SelectionHighlight.area(raw, list: Settings.shared.layout == .list)
+        let o = model.scrollOffset, room: CGFloat = ScrollEdges.band
+        if f.minY - room < o { scroll(to: f.minY - room, animated: true) }
+        else if f.maxY + room > o + v.height { scroll(to: f.maxY + room - v.height, animated: true) }
+    }
+
+    /// The pointer resting on an end of the scrolling area that has more past it scrolls that way, faster the
+    /// deeper it is in (like the arrows of a long menu), and selects nothing there.
+    private var edgeTimer: Timer?
+    private var edgeLast: CFTimeInterval = 0
+    private func edgeDepth(_ p: CGPoint) -> CGFloat? {
+        guard let v = model.viewport, p.x >= v.minX, p.x <= v.maxX else { return nil }
+        let band = ScrollEdges.band
+        if model.selection.moreAbove, p.y >= v.minY - 6, p.y < v.minY + band { return -min(1, (v.minY + band - p.y) / band) }
+        if model.selection.moreBelow, p.y > v.maxY - band, p.y <= v.maxY + 6 { return min(1, (p.y - (v.maxY - band)) / band) }
+        return nil
+    }
+    private func edgeScroll() {
+        guard edgeTimer == nil else { return }
+        edgeLast = CACurrentMediaTime()
+        let t = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.edgeTick() }
+        RunLoop.main.add(t, forMode: .common)
+        edgeTimer = t
+    }
+    private func edgeTick() {
+        let now = CACurrentMediaTime(), dt = min(now - edgeLast, 0.05)
+        edgeLast = now
+        guard model.open, !closing, let d = edgeDepth(contentPoint(NSEvent.mouseLocation)) else { edgeTimer?.invalidate(); edgeTimer = nil; return }
+        let speed = 180 + 720 * d * d   // pt/s
+        scroll(to: model.scrollOffset + (d < 0 ? -1 : 1) * speed * dt, animated: false)
+    }
+
+    /// A point on screen → the shelf content's space.
+    private func contentPoint(_ m: NSPoint) -> CGPoint {
+        let wf = window.frame
+        return CGPoint(x: m.x - wf.minX - host.frame.minX, y: (wf.maxY - m.y) - host.frame.minY)
+    }
+
+    /// Selects the item under the pointer (after the pointer or the items moved).
+    private func selectUnderPointer() {
+        guard model.open, !closing, model.actionsFor == nil, transitionLayer == nil else { return }
+        let p = contentPoint(NSEvent.mouseLocation)
+        if edgeDepth(p) != nil { edgeScroll(); return }
         if let id = hoverItem(at: p), id != model.selectedID { model.selectedID = id }
     }
 
@@ -686,7 +1407,8 @@ final class ShelfController: NSObject {
             NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] e in self?.pointerMoved(); return e },
         ].compactMap { $0 }
         outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.close(animated: true)
+            guard let self, !self.keptOpenForTest else { return }
+            self.close(animated: true)
         }
         // Right-click on an item: its action card, instead of the system's menu.
         rightMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] e in
@@ -701,7 +1423,7 @@ final class ShelfController: NSObject {
             return nil
         }
         outsideSince = nil
-        exitTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMouseExit() }
+        exitTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.checkMouseExit(); self?.prepareWhenIdle() }
     }
 
     private func removeMonitors() {
@@ -734,6 +1456,8 @@ final class ShelfController: NSObject {
     private func handleKey(_ e: NSEvent) -> Bool {
         if e.modifierFlags.contains(.command) {
             if e.charactersIgnoringModifiers == "," { model.onSettings?(); return true }
+            if e.charactersIgnoringModifiers == "1" { switchLayout(to: .grid); return true }
+            if e.charactersIgnoringModifiers == "2" { switchLayout(to: .list); return true }
             return false
         }
         // Using the keyboard means the user is here on purpose: don't auto-close on mouse exit.
@@ -742,8 +1466,8 @@ final class ShelfController: NSObject {
         case 53:  // esc
             if model.actionsFor != nil { withAnimation(.easeOut(duration: 0.12)) { model.actionsFor = nil } }
             else if model.keys.isEmpty { close(animated: true) } else { model.keys = []; model.selectedID = nil }
-        case 123, 126: model.move(-1)
-        case 124, 125: model.move(1)
+        case 123, 126: model.move(-1); reveal(model.selectedID)
+        case 124, 125: model.move(1); reveal(model.selectedID)
         case 36, 76:
             if let s = model.selected ?? model.flat.first { pick(s) }
         case 51:  // delete

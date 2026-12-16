@@ -102,6 +102,51 @@ MacBook display (120 Hz), demo items, list layout, 2026-12-04:
 
 The first frame moves a little later than before: the old highlight cross-faded in at the new row, the new one slides there. Sampling the old version with `sample` showed the rows' text and icons being drawn on the CPU (`CGDrawingLayer`, `argb32_image`) on every frame of the highlight's animation; after the change that work is gone from the main thread.
 
+## Switching grid ⇄ list: `--layout-bench`
+```bash
+open -n -W --env AM_DEMO=1 --stdout log.txt "All Menus.app" --args --layout-bench [<folder for pictures>]
+```
+Opens the shelf on the MacBook display and switches grid → list → grid → list → grid, getting each switch ready first as a pointer approaching the toggle would. For each switch it reports:
+- the frames really drawn in the first 0.4 s (ScreenCaptureKit, as `--fps` above) and main-thread stalls;
+- whether the shelf ended exactly as if it had been opened in that layout: size equal to a fresh measurement, live content fully visible, no transition layer left, and every frame of the copy laid out ahead equal to where the live content put it;
+- whether the pictures look like the live content: a layout change starts from a picture of the current layout and lands on one of the other, both made off screen. The bench films the live content, the prepared picture in its place, and the live content again (the noise floor: the desktop behind Liquid Glass can change), and reports the share of pixels that differ by more than 32 of 255. More than 0.5 % above the floor fails. With a folder, the three frames and a difference map are saved, with the screen at 0, 40, 90, 150, 250 and 450 ms of each switch.
+
+Options, as environment variables: `AM_STYLE=glass` (this run only; the saved setting is untouched), `AM_DEMO_COUNT=<n>` (more demo items), `AM_LAYOUT_SNAP=1` (the old way: the setting changed, the content replaced at once, only the outline animated), `AM_LAYOUT_KEYS=1` (no pointer near the toggle: ready only if the shelf got ready while idle), `AM_NO_IDLE_PREP=1` with it (nothing ready: the worst case). Without `AM_DEMO`, the Mac's own items. The pointer isn't moved, and clicks elsewhere don't close the shelf while it runs.
+
+MacBook display (120 Hz), 2026-12-10, four switches each:
+
+| | Frames in the first 0.4 s | Longest gap | Late frames | Main thread at the click |
+|---|---|---|---|---|
+| Old way: content replaced at once, outline animated | 100–107 fps | 12–31 ms | 0–2 per switch | 27–39 ms, twice per switch |
+| First flight (pictures taken at the click) | 99–107 fps | 12–23 ms | 1–3 per switch | 14–21 ms, then 19–29 ms of SwiftUI layout |
+| Now, notch style, 11 / 22 / 33 demo items | 105–112 fps | 10–17 ms | 0–2 per switch, 0 in 8 of 12 | 0.6–2.5 ms; SwiftUI layout 28–57 ms runs during the flight |
+| Now, Liquid Glass, 11 / 22 / 33 demo items | 105–111 fps | 10–19 ms | 0–1 per switch, 0 in 7 of 12 | 0.4–2.9 ms |
+| Now, ⌘1 / ⌘2 (ready while idle) | 109–112 fps | 11 ms | 0 | 0.9–1.5 ms |
+| Now, nothing ready (prepared at the keypress, then the flight) | 110–111 fps | 11 ms | 0 | starts after the five preparation steps |
+| Now, this Mac's items (notch style) | 108–110 fps | 11–12 ms | 0 | 0.5–1.4 ms |
+
+All 36 switches ended exactly as a fresh opening in that layout, and every picture matched the live content: 0.00–0.01 % of pixels differing, in both styles. The picture check found one bug on the way: drawing the pictures into an sRGB IOSurface (an attempt to make the handover cheaper) changed the orange and red dots enough to show (0.15 %); the plain CGImage matches exactly, and the handover was never the slow part. The slow part was SwiftUI drawing the old layout again at the new size inside the commit, which changing the content's published sizes before the commit had caused.
+
+`AM_SCROLL_FRACTION=0.5` scrolls half way and selects the item in the middle of the view before each switch, and checks that it keeps its height in view across the switch (unless the other layout can't scroll that far). With 33 items, scrolled half way, 2026-12-16: notch and Liquid Glass, 4 switches each, 0–1 late frames per switch (0 in 6 of 8), the anchor kept to the point every time; pictures 0.01 % from the live content once the fade of the ends was drawn into them (0.09–0.11 % before).
+
+## Scrolling: `--scroll-bench`
+```bash
+open -n -W --env AM_DEMO=1 --env AM_DEMO_COUNT=33 --stdout log.txt "All Menus.app" --args --scroll-bench
+```
+Opens the list on the MacBook display and checks: the shelf ends 40 pt above the bottom of the screen and its items scroll; ↓ through every item keeps the selected one fully in view, and ↑ back to the first; typing starts at the top of the results; synthetic two-finger scrolling (phased, continuous, an event every 8 ms, as a trackpad sends) reaches the shelf, which never activates the app, with the frames drawn while it scrolls and main-thread stalls, and afterwards the item under the resting pointer is selected; the pointer resting on the bottom end scrolls to the last item without selecting anything on the way, stops when it leaves, and the top end scrolls back. It moves the pointer (no clicks): hands off the mouse. `AM_SCROLL_NOPOINTER=1` stops before the pointer steps.
+
+MacBook display (120 Hz), 2026-12-16:
+
+| | Content height | Scrolling (1 s at 600 pt/s) | Bottom end to the last item |
+|---|---|---|---|
+| 33 demo items, notch | 942 pt (cap 942), 552 pt to scroll | 110.8 fps, 0 late frames, no stall over 8 ms | 552 pt in 1.0 s |
+| 60 demo items, notch | 942 pt, 1632 pt to scroll | 109.1 fps, 0 late frames | 1632 pt in 3.0 s |
+| 33 demo items, Liquid Glass | 903 pt (cap 903), 559 pt to scroll | 106.5 fps, 1 late frame | 559 pt in 1.0 s |
+
+All keyboard, search and end checks passed. The first version faded the ends with a SwiftUI `.mask`: 60 items scrolled at 80.8 fps with 28 late frames, and the list highlight dropped 63 % of its frames moving between rows; with a Core Animation mask set only while there is more to scroll, 109 fps with none late. Idle preparation of a layout change (see `--layout-bench`) first ran its steps back to back (125 ms in one block) and again after every arrow key; its steps now leave a frame between them and wait for 0.4 s without selection changes.
+
+`--right-click-test` now runs at the top, half way and at the end when the items scroll: items fully in view must be hit as before, points on items scrolled out of view must hit nothing (33 items: 460 of 460 points; grid with 60 items: 300 of 300).
+
 ## Korean input
 ```bash
 "$AM" --hangul-test

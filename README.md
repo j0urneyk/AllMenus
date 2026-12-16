@@ -4,14 +4,15 @@
 
 On a MacBook with a notch, menu bar items that don't fit simply disappear. All Menus collects all of them, and clicking one opens **that app's own menu**, exactly as it would from the menu bar.
 
-<p align="center"><img src="docs/images/demo.gif" alt="The shelf growing out of the notch, the selection gliding between items, and the shelf folding back into the notch" width="720"></p>
+<p align="center"><img src="docs/images/demo.gif" alt="The shelf growing out of the notch as a list, the selection gliding between rows, the items flying into the grid and back, and the shelf folding back into the notch" width="720"></p>
 
 ## Features
 - **Out of the notch:** rest the pointer on the notch, click it, or press **⌃⌥M**. The shelf takes only the notch's width at menu bar height and widens below it, so it never covers the menu bar.
 - **The real menus:** clicking an item opens the app's actual menu or popover at its spot in the menu bar. The icon flies there first; items hidden behind the notch are drawn into the notch.
 - **Hidden items stand out:** items the notch is hiding get their own section and an orange dot.
+- **Any number of items:** the shelf stops 40 pt above the bottom of the screen and the items scroll: two-finger scrolling, the arrow keys (the selected item stays in view), or resting the pointer on the faded end that shows a chevron, as in a long menu.
 - **Search as you type:** the shelf keeps its size while you search. The grid dims what doesn't match; the list gathers the matches at the top. Korean input and initial-consonant search are supported.
-- **Grid or list,** original-color or monochrome icons, pinning, reordering and hiding items.
+- **Grid or list,** switched right in the shelf (the toggle next to ⚙︎, or ⌘1 / ⌘2): every item flies from its place in one layout to its place in the other. Original-color or monochrome icons, pinning, reordering and hiding items.
 - **Real icons:** with Screen Recording allowed, icons look exactly like they do in your menu bar.
 - **Smooth:** animations run at the display's refresh rate (up to 120 Hz), and can be simplified or turned off. macOS "Reduce motion" is respected.
 - **Right-click an item** for a card with what you can do with it: open it, hide it from the menu bar (or show it again), pin it to the front, or quit its app.
@@ -48,7 +49,9 @@ If a permission is on in the list but All Menus doesn't see it (this happens aft
 |---|---|
 | Open | Rest the pointer on the notch (0.1 s by default), click the notch, or press ⌃⌥M |
 | Pick an item | Click it, or move with the arrow keys and press ⏎ |
+| More items than fit | Scroll with two fingers, or rest the pointer on the end with the chevron |
 | Search | Just type; esc clears the search, esc again closes |
+| Grid or list | The toggle next to ⚙︎ in the shelf, or ⌘1 / ⌘2 |
 | Item actions | Right-click (or two-finger click) an item: open, hide from / show in the menu bar, pin, quit the app. esc or a click elsewhere closes the card |
 | Settings | ⚙︎ in the shelf, ⌘, , or open the app again |
 

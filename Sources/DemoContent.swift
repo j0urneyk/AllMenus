@@ -52,9 +52,13 @@ enum DemoContent {
         ("Clock", { text("Tue 18 Nov  5:50 PM") }, false, true),
     ]
 
+    /// How many items (AM_DEMO_COUNT, for measuring with more items): the catalog repeated, names numbered.
+    static var count: Int { Int(ProcessInfo.processInfo.environment["AM_DEMO_COUNT"] ?? "") ?? catalog.count }
+
     static func items() -> [MenuExtra] {
-        catalog.enumerated().map { i, entry in
-            MenuExtra(pid: pid_t(-1 - i), appName: entry.0, bundleID: "demo.\(i)", appIcon: nil,
+        (0..<count).map { i in
+            let entry = catalog[i % catalog.count], round = i / catalog.count
+            return MenuExtra(pid: pid_t(-1 - i), appName: round == 0 ? entry.0 : "\(entry.0) \(round + 1)", bundleID: "demo.\(i)", appIcon: nil,
                       element: AXUIElementCreateApplication(0), index: i, title: "", detail: "",
                       frame: CGRect(x: 900 + i * 40, y: 4, width: 32, height: 24),
                       hidden: entry.2, hiddenHere: entry.2, captureRect: nil, captureDimmed: false)
@@ -64,13 +68,15 @@ enum DemoContent {
     /// Symbol for the icon column of the list when the item's own picture is wide text (timer, clock).
     static func listSymbol(for item: MenuExtra) -> IconImage? {
         guard enabled, item.bundleID?.hasPrefix("demo.") == true else { return nil }
-        let name = ["Timer": "timer", "Clock": "clock", "Battery": "battery.75"][item.appName] ?? "app.dashed"
+        let base = Int(item.bundleID?.dropFirst(5) ?? "").map { catalog[$0 % catalog.count].0 } ?? item.appName
+        let name = ["Timer": "timer", "Clock": "clock", "Battery": "battery.75"][base] ?? "app.dashed"
         return IconImage(image: symbol(name), mono: true)
     }
 
     static func icons(for items: [MenuExtra]) -> [String: IconImage] {
-        Dictionary(uniqueKeysWithValues: zip(items, catalog).map { item, entry in
-            (item.id, IconImage(image: entry.1(), mono: entry.3))
+        Dictionary(uniqueKeysWithValues: items.enumerated().map { i, item in
+            let entry = catalog[i % catalog.count]
+            return (item.id, IconImage(image: entry.1(), mono: entry.3))
         })
     }
 }

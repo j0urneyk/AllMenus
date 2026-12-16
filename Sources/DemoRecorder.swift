@@ -4,7 +4,7 @@ import ScreenCaptureKit
 import CoreMedia
 import UniformTypeIdentifiers
 
-/// Records the shelf opening, moving its selection and closing, for the README. Only the shelf's own
+/// Records the shelf opening, moving its selection, switching list → grid → list and closing, for the README. Only the shelf's own
 /// window is captured (never the desktop behind it), with demo items, and each frame is laid over a
 /// drawn backdrop. Writes an animated GIF.
 final class DemoRecorder: NSObject, SCStreamOutput {
@@ -23,14 +23,15 @@ final class DemoRecorder: NSObject, SCStreamOutput {
 
     func run() {
         DemoContent.enabled = true
-        // Record the grid (restored afterwards: the setting is persisted).
+        // Start in the list (restored afterwards: the setting is persisted).
         savedLayout = Settings.shared.layout
-        Settings.shared.layout = .grid
+        Settings.shared.layout = .list
         let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.screens[0]
         shelf.forcedScreen = screen
         shelf.holdMorphForRecording = true
         shelf.show(byHover: true)          // closed, notch-sized shelf on screen; nothing moves yet
         shelf.keepOpenForTest()
+        shelf.fitWindowToBothLayoutsForTest()
         let windowID = CGWindowID(shelf.windowNumber)
         let size = shelf.windowFrame.size
         let notch = NotchTrigger.notchRect(on: screen)?.size ?? CGSize(width: 185, height: 32)   // here, not in the task: NSScreen stays on the main thread
@@ -54,18 +55,20 @@ final class DemoRecorder: NSObject, SCStreamOutput {
 
     private func after(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
 
-    /// open → glide the selection across a few items → close.
+    /// open → glide the selection down a few rows → grid → glide across tiles → back to the list → close.
     private func script(size: CGSize, notch: CGSize) {
         lock.lock(); recording = true; lock.unlock()
         let t0 = CACurrentMediaTime()
         if ProcessInfo.processInfo.environment["AM_REC_DEBUG"] != nil { print("script starts at", t0) }
         after(0.25) { self.shelf.pendingMorph?() }
         let model = shelf.model
-        for (k, t) in [1.25, 1.55, 1.85, 2.15, 2.45].enumerated() {
-            after(t) { let f = model.flat; if f.count > k + 1 { model.selectedID = f[k + 1].id } }
-        }
-        after(3.0) { self.shelf.close(animated: true) }
-        after(3.7) {
+        func select(_ k: Int) { let f = model.flat; if f.count > k { model.selectedID = f[k].id } }
+        for (k, t) in [1.25, 1.5, 1.75, 2.0].enumerated() { after(t) { select(k + 3) } }
+        after(2.6) { self.shelf.switchLayout(to: .grid) }      // ready by then: the shelf prepares it while idle
+        for (k, t) in [3.5, 3.75, 4.0].enumerated() { after(t) { select(k + 7) } }
+        after(4.7) { self.shelf.switchLayout(to: .list) }
+        after(5.8) { self.shelf.close(animated: true) }
+        after(6.5) {
             self.lock.lock(); self.recording = false; self.lock.unlock()
             Task { try? await self.stream?.stopCapture(); await MainActor.run { self.write(size: size, notch: notch) } }
         }

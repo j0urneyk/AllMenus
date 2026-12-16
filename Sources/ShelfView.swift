@@ -5,9 +5,15 @@ import SwiftUI
 /// (and the footer line naming the item) instead of the whole shelf.
 final class ShelfSelection: ObservableObject {
     @Published var id: String?
-    /// Each item's frame in the shelf content's own space (top-left origin): the icon column of a list
-    /// row, or a whole tile. Also where action cards go and right-clicks land.
+    /// Where things are, top-left origin: each item (the icon column of a list row, or a whole tile) and section
+    /// title ("~…") in the scrolled content's own space, so scrolling doesn't change them; the header, the footer and
+    /// the scrolling area itself ("#…") in the shelf content's space. ShelfModel.itemFrames puts it all in the latter.
     @Published var frames: [String: CGRect] = [:]
+    /// Which ends of the scrolling area have more items past them (shown as a fade and a chevron there).
+    @Published var moreAbove = false
+    @Published var moreBelow = false
+    /// Off while the layout changes: a copy of it flies on its own layer then.
+    @Published var hidden = false
 }
 
 /// State shared between the shelf window (AppKit) and its SwiftUI content.
@@ -59,13 +65,27 @@ final class ShelfModel: ObservableObject {
     }
 
     var onPick: ((MenuExtra) -> Void)?
+    /// Grid ⇄ list from the shelf's header.
+    var onLayout: ((ShelfLayout) -> Void)?
     var onSettings: (() -> Void)?
     /// The item whose action card is open (right-click on it).
     @Published var actionsFor: String?
     var onAction: ((MenuExtra, ItemAction) -> Void)?
     /// Each item's frame in the shelf content's own coordinates (top-left origin): where action cards go,
     /// right-clicks land, and flights start.
-    var itemFrames: [String: CGRect] { selection.frames }
+    var itemFrames: [String: CGRect] { Self.contentSpace(selection.frames, offset: scrollOffset) }
+    /// How far the items are scrolled (kept up to date by ShelfController; not published: scrolling re-renders nothing).
+    var scrollOffset: CGFloat = 0
+    /// The scrolling area in the shelf content's space.
+    var viewport: CGRect? { selection.frames["#viewport"] }
+
+    /// Recorded frames → the shelf content's space, for a given scroll offset.
+    static func contentSpace(_ raw: [String: CGRect], offset: CGFloat) -> [String: CGRect] {
+        guard let v = raw["#viewport"] else { return raw }
+        var out = raw
+        for (k, f) in raw where !k.hasPrefix("#") { out[k] = f.offsetBy(dx: v.minX, dy: v.minY - offset) }
+        return out
+    }
     /// Records an item's frames (only real changes are published).
     func setFrame(_ id: String, _ f: CGRect) {
         if selection.frames[id] != f { selection.frames[id] = f }
@@ -298,6 +318,13 @@ struct ShelfContent: View {
     @ObservedObject var model: ShelfModel
     @ObservedObject var settings: Settings
     @ObservedObject private var switching = MenuBarSwitchState.shared
+    /// Measuring the other layout ahead of a switch (see ShelfController.prepareLayoutSwitch).
+    var layoutOverride: ShelfLayout? = nil
+    /// With layoutOverride: the size of a copy made for a layout change (nil: measure, take what it needs).
+    var sizeOverride: CGSize? = nil
+    private var layout: ShelfLayout { layoutOverride ?? settings.layout }
+    /// A copy made for a layout change shows the ends of its own scroll position.
+    @Environment(\.edgeSource) private var edgeSource
 
     /// Center-out cascade: tiles nearest the notch (horizontal middle, top row) appear first.
     private func revealDelay(_ item: MenuExtra, index: Int) -> Double {
@@ -308,11 +335,48 @@ struct ShelfContent: View {
     }
 
     var body: some View {
-        let sections = model.sections
         VStack(alignment: .leading, spacing: 10) {
             if !model.glass { Color.clear.frame(width: 1, height: model.topInset + 2) }
-            header
-            if model.isSearching && model.flat.isEmpty && settings.layout == .list {
+            header.modifier(Tracked(model: model, id: "#header"))
+            itemsArea
+            footer.modifier(Tracked(model: model, id: "#footer"))
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, model.glass ? 12 : 0)
+        .padding(.bottom, 12)
+        .frame(minWidth: 340, alignment: .leading)
+        // While open, the content keeps the size it opened with (see ShelfModel.lockedSize). A copy made for a layout
+        // change gets the size it will have; measured for a layout given explicitly, the content takes what it needs.
+        .frame(width: layoutOverride == nil ? model.lockedSize?.width : sizeOverride?.width,
+               height: layoutOverride == nil ? model.lockedSize?.height : sizeOverride?.height, alignment: .top)
+        // The action card of a right-clicked item, over the content (it never changes the shelf's size).
+        .coordinateSpace(name: "shelfContent")
+        .overlay(alignment: .topLeading) { actionCard }
+    }
+
+    /// The sections, in a scrolling area: it takes what the shelf leaves between header and footer, which is all
+    /// they need unless that would be taller than the screen allows (ShelfController.fit).
+    private var itemsArea: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 10) { sectionsBody }
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // The selection highlight: one shape behind the items that glides to the selected one.
+                .background(alignment: .topLeading) {
+                    SelectionHighlight(selection: model.selection, list: layout == .list, motion: settings.effectiveAnimation == .full)
+                }
+                .coordinateSpace(name: "shelfScroll")
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.never)
+        .modifier(Tracked(model: model, id: "#viewport"))
+        .modifier(ScrollEdges(selection: edgeSource ?? model.selection))
+    }
+
+    @ViewBuilder
+    private var sectionsBody: some View {
+        let sections = model.sections
+            if model.isSearching && model.flat.isEmpty && layout == .list {
                 VStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").font(.system(size: 20, weight: .light))
                     Text(L("Nothing matches “%@”", model.query)).font(.system(size: 12))
@@ -332,8 +396,9 @@ struct ShelfContent: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .padding(.leading, 2)
+                        .modifier(Tracked(model: model, id: "~section-" + s.id, space: "shelfScroll"))
                     }
-                    if settings.layout == .list {
+                    if layout == .list {
                         VStack(spacing: 2) {
                             ForEach(s.items) { item in
                                 ListRow(model: model,
@@ -369,24 +434,6 @@ struct ShelfContent: View {
                     }
                 }
             }
-            // Keeps the footer at the bottom of the fixed-size shelf while search results are fewer
-            // (adds nothing when the content has its natural size).
-            Spacer(minLength: 0)
-            footer
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, model.glass ? 12 : 0)
-        .padding(.bottom, 12)
-        .frame(minWidth: 340, alignment: .leading)
-        // While open, the content keeps the size it opened with (see ShelfModel.lockedSize).
-        .frame(width: model.lockedSize?.width, height: model.lockedSize?.height, alignment: .top)
-        // The selection highlight: one shape behind the items that glides to the selected one.
-        .background(alignment: .topLeading) {
-            SelectionHighlight(selection: model.selection, list: settings.layout == .list, motion: settings.effectiveAnimation == .full)
-        }
-        // The action card of a right-clicked item, over the content (it never changes the shelf's size).
-        .coordinateSpace(name: "shelfContent")
-        .overlay(alignment: .topLeading) { actionCard }
     }
 
     @ViewBuilder
@@ -443,6 +490,9 @@ struct ShelfContent: View {
             .contentShape(Capsule())
             .onTapGesture { model.onFocusSearch?() }
 
+            LayoutToggle(layout: layout) { model.onLayout?($0) }
+                .modifier(Tracked(model: model, id: "#toggle"))
+
             Button { model.onSettings?() } label: {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 12))
@@ -460,7 +510,7 @@ struct ShelfContent: View {
         HStack(spacing: 10) {
             if model.isSearching && model.flat.isEmpty {
                 // The list says it in the middle of the shelf; the grid keeps its tiles, so it says it here.
-                Text(settings.layout == .grid ? L("Nothing matches “%@”", model.query) : "")
+                Text(layout == .grid ? L("Nothing matches “%@”", model.query) : "")
                     .lineLimit(1).truncationMode(.middle)
             } else if let p = switching.pending {
                 HStack(spacing: 6) {
@@ -472,13 +522,96 @@ struct ShelfContent: View {
                 FooterStatus(model: model, selection: model.selection)
             }
             Spacer(minLength: 12)
-            KeyHint(key: settings.layout == .list ? "↑↓" : "←→", label: L("Move"))
+            KeyHint(key: layout == .list ? "↑↓" : "←→", label: L("Move"))
             KeyHint(key: "⏎", label: L("Open"))
             KeyHint(key: "esc", label: L("Close"))
         }
         .font(.system(size: 10.5))
         .foregroundStyle(.secondary)
         .padding(.top, 2)
+    }
+}
+
+/// Records a view's frame in the shelf content's space under `id` (the header, section titles and footer
+/// travel with the items when the layout changes; the toggle's frame tells when the pointer heads for it).
+struct Tracked: ViewModifier {
+    let model: ShelfModel
+    let id: String
+    /// Items are recorded in the scrolled content's space, the rest in the shelf content's.
+    var space = "shelfContent"
+    /// Off for the copy of the content that is only measured: its frames are not the shelf's.
+    @Environment(\.recordsFrames) private var records
+    /// Where the frames go instead of the shelf's model (the copy laid out ahead of a layout change).
+    @Environment(\.frameSink) private var sink
+    func body(content: Content) -> some View {
+        if !records { content } else { tracked(content) }
+    }
+    private func tracked(_ content: Content) -> some View {
+        let put: (CGRect) -> Void = { f in if let sink { sink(id, f) } else { model.setFrame(id, f) } }
+        return content.background(GeometryReader { g in
+            Color.clear
+                .onAppear { put(g.frame(in: .named(space))) }
+                .onChange(of: g.frame(in: .named(space))) { _, f in put(f) }
+        })
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var recordsFrames = true
+    @Entry var frameSink: ((String, CGRect) -> Void)? = nil
+    /// Off in the copy laid out ahead of a layout change: its picture must not show a highlight.
+    @Entry var showsSelection = true
+    @Entry var edgeSource: ShelfSelection? = nil
+}
+
+/// The ends of the scrolling area when there is more past them: a chevron shows the way (resting the pointer on it
+/// scrolls, like the arrows of a long menu; see ShelfController.edgeScroll), and the items fade out there (a Core
+/// Animation mask on the scroll view, set only while there is more: a SwiftUI mask made SwiftUI redraw the whole
+/// area for every frame of the highlight's movement and of scrolling, and dropped 60 % of the frames).
+struct ScrollEdges: ViewModifier {
+    @ObservedObject var selection: ShelfSelection
+    static let band: CGFloat = 22
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) { chevron("chevron.compact.up").opacity(selection.moreAbove ? 1 : 0) }
+            .overlay(alignment: .bottom) { chevron("chevron.compact.down").opacity(selection.moreBelow ? 1 : 0) }
+            .animation(.easeOut(duration: 0.15), value: selection.moreAbove)
+            .animation(.easeOut(duration: 0.15), value: selection.moreBelow)
+    }
+    private func chevron(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
+            .frame(height: Self.band).allowsHitTesting(false)
+    }
+}
+
+/// Grid ⇄ list, in the header: two icons in a capsule, the current one on a plate that slides to the other.
+struct LayoutToggle: View {
+    let layout: ShelfLayout
+    let pick: (ShelfLayout) -> Void
+    @Namespace private var ns
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach([ShelfLayout.grid, .list]) { l in
+                Button { pick(l) } label: {
+                    Image(systemName: l == .grid ? "square.grid.2x2" : "list.bullet")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 30, height: 24)
+                        .foregroundStyle(l == layout ? Color.primary : Color.secondary)
+                        .background {
+                            if l == layout {
+                                Capsule().fill(Color.primary.opacity(0.14)).matchedGeometryEffect(id: "plate", in: ns)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(l == .grid ? L("Grid (⌘1)") : L("List (⌘2)"))
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Color.primary.opacity(0.08)))
+        .animation(Settings.shared.effectiveAnimation == .full ? .spring(response: 0.25, dampingFraction: 0.85) : nil, value: layout)
     }
 }
 
@@ -508,11 +641,12 @@ struct SelectionHighlight: View {
     @ObservedObject var selection: ShelfSelection
     let list: Bool
     let motion: Bool
+    @Environment(\.showsSelection) private var showsSelection
     /// Appearing after having been hidden is a fade in place, not a slide from elsewhere.
     @State private var shown = false
 
     /// The highlighted area of an item: list frames hold the icon column of a 420 × 38 row that starts 10 pt to its left.
-    private func area(_ f: CGRect) -> CGRect {
+    static func area(_ f: CGRect, list: Bool) -> CGRect {
         list ? CGRect(x: f.minX - 10, y: f.midY - 19, width: 420, height: 38) : f
     }
 
@@ -526,7 +660,7 @@ struct SelectionHighlight: View {
     }()
 
     var body: some View {
-        let r = selection.id.flatMap { selection.frames[$0] }.map(area)
+        let r = selection.hidden || !showsSelection ? nil : selection.id.flatMap { selection.frames[$0] }.map { Self.area($0, list: list) }
         let radius: CGFloat = list ? 10 : 12
         RoundedRectangle(cornerRadius: radius, style: .continuous)
             .fill(Color.accentColor.opacity(0.3))
@@ -573,11 +707,7 @@ struct ListRow: View {
         HStack(spacing: 12) {
             IconView(icon: leadingIcon, forceMono: forceMono, maxWidth: 28)
                 .frame(width: 34)
-                .background(GeometryReader { g in
-                    Color.clear
-                        .onAppear { model.setFrame(item.id, g.frame(in: .named("shelfContent"))) }
-                        .onChange(of: g.frame(in: .named("shelfContent"))) { _, f in model.setFrame(item.id, f) }
-                })
+                .modifier(Tracked(model: model, id: item.id, space: "shelfScroll"))
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.shortName).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
                 if !secondary.isEmpty {
@@ -685,11 +815,7 @@ struct TileView: View {
         .animation(revealed && motion ? .spring(response: 0.42, dampingFraction: 0.72).delay(revealDelay) : nil, value: revealed)
         .animation(motion ? .spring(response: 0.22, dampingFraction: 0.65) : nil, value: hover)
         .contentShape(RoundedRectangle(cornerRadius: 12))
-        .background(GeometryReader { g in
-            Color.clear
-                .onAppear { model.setFrame(item.id, g.frame(in: .named("shelfContent"))) }
-                .onChange(of: g.frame(in: .named("shelfContent"))) { _, f in model.setFrame(item.id, f) }
-        })
+        .modifier(Tracked(model: model, id: item.id, space: "shelfScroll"))
         // Only the tile's little pop; which item is selected follows the pointer in ShelfController.pointerMoved.
         .onHover { hover = $0 }
         .onTapGesture(perform: onPick)

@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var suite: BuiltinSuite?
     var recorder: DemoRecorder?
     var bench: HoverBench?
+    var layoutBench: LayoutBench?
+    var scrollBench: ScrollBench?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let args = CommandLine.arguments
@@ -39,6 +41,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             SettingsWindow.shared.show(pane: pane)
         }
         if args.contains("--show") { shelf.show(byHover: false) }
+        if args.contains("--scroll-bench") {
+            // Judge for a shelf taller than the screen (moves the pointer over the shelf; no clicks).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                guard let b = ScrollBench(shelf: shelf) else { print("RESULT FAIL: no built-in display"); exit(1) }
+                scrollBench = b
+                b.run()
+            }
+        }
+        if let i = args.firstIndex(of: "--layout-bench") {
+            // Judge for switching grid ⇄ list while open (no pointer needed).
+            let out = i + 1 < args.count && !args[i + 1].hasPrefix("-") ? args[i + 1] : nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
+                guard let b = LayoutBench(shelf: shelf, out: out) else { print("RESULT FAIL: no built-in display"); exit(1) }
+                layoutBench = b
+                b.run()
+            }
+        }
         if let i = args.firstIndex(of: "--hover-bench") {
             // Judge for how the selection follows the pointer (moves the pointer over the shelf; no clicks).
             let only = i + 1 < args.count && !args[i + 1].hasPrefix("-") ? args[i + 1] : nil
@@ -319,18 +338,40 @@ if let i = args.firstIndex(of: "--render-ui"), i + 1 < args.count {
 }
 if args.contains("--right-click-test") {
     // Opens the shelf (never touching the pointer) and asks, for each item, which item a right-click at points on its
-    // row or tile would hit: the icon, the name, the far side, just above and below. Each must be that item.
+    // row or tile would hit: the icon, the name, the far side, just above and below. Each must be that item. When the
+    // items scroll, it does so at the top, half way and at the end: items fully in view must be hit as above, and
+    // points on items scrolled out of view must hit nothing.
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let shelf = ShelfController()
     var failed = 0, total = 0
     DispatchQueue.main.async {
         shelf.show(byHover: false)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+        var hidden = 0
+        func pass(_ fractions: [CGFloat]) {
+            guard let fr = fractions.first else {
+                print("\(total - failed)/\(total) points hit the right item (\(hidden) points on items out of view hit nothing, as they should)")
+                print(failed == 0 ? "RESULT PASS" : "RESULT FAIL")
+                shelf.close(animated: false)
+                exit(failed == 0 ? 0 : 1)
+            }
+            shelf.scrollForTest(to: shelf.maxScrollOffsetForTest * fr)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             let frames = shelf.itemFramesForTest
-            print("layout \(Settings.shared.layout.rawValue), \(shelf.flatForTest.count) items, \(frames.count) frames")
+            let view = frames["#viewport"] ?? .infinite
+            print("layout \(Settings.shared.layout.rawValue), \(shelf.flatForTest.count) items, \(frames.count) frames, scrolled \(Int(shelf.scrollOffsetForTest)) of \(Int(shelf.maxScrollOffsetForTest)) pt")
             for it in shelf.flatForTest {
                 guard let f = frames[it.id] else { print("no frame:", it.displayName); failed += 1; continue }
+                let row = Settings.shared.layout == .list ? CGRect(x: f.minX, y: f.midY - 19, width: f.width, height: 38) : f
+                if row.maxY <= view.minY || row.minY >= view.maxY {
+                    // Out of view: nothing there may be hit.
+                    for p in [CGPoint(x: f.midX, y: f.midY), CGPoint(x: f.maxX + 120, y: f.midY)] where shelf.item(at: p) == it.id {
+                        failed += 1; print("FAIL \(it.displayName) is out of view but was hit")
+                    }
+                    hidden += 2
+                    continue
+                }
+                if row.minY < view.minY || row.maxY > view.maxY { continue }   // partly in view
                 let pts: [(String, CGPoint)] = Settings.shared.layout == .list
                     ? [("icon", CGPoint(x: f.midX, y: f.midY)), ("name", CGPoint(x: f.maxX + 120, y: f.midY)), ("far right", CGPoint(x: f.maxX + 330, y: f.midY)),
                        ("above", CGPoint(x: f.maxX + 120, y: f.midY - 14)), ("below", CGPoint(x: f.maxX + 120, y: f.midY + 14))]
@@ -342,10 +383,11 @@ if args.contains("--right-click-test") {
                     if got != it.id { failed += 1; print("FAIL \(it.displayName) \(n): got \(got ?? "nothing")") }
                 }
             }
-            print("\(total - failed)/\(total) points hit the right item")
-            print(failed == 0 ? "RESULT PASS" : "RESULT FAIL")
-            shelf.close(animated: false)
-            exit(failed == 0 ? 0 : 1)
+            pass(Array(fractions.dropFirst()))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            pass(shelf.maxScrollOffsetForTest > 0 ? [0, 0.5, 1] : [0])
         }
     }
     app.run()

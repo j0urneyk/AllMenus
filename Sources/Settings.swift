@@ -147,7 +147,8 @@ final class Settings: ObservableObject {
         placement = PanelPlacement(rawValue: d.string(forKey: "placement") ?? "") ?? .notch
         hotkeyEnabled = d.bool(forKey: "hotkeyEnabled")
         hotkey = (d.data(forKey: "hotkey")).flatMap { try? JSONDecoder().decode(KeyCombo.self, from: $0) } ?? .default
-        panelStyle = PanelStyle(rawValue: d.string(forKey: "panelStyle") ?? "") ?? .notch
+        // AM_STYLE (tests): this run only, without touching the saved setting.
+        panelStyle = PanelStyle(rawValue: ProcessInfo.processInfo.environment["AM_STYLE"] ?? d.string(forKey: "panelStyle") ?? "") ?? .notch
         iconStyle = IconStyle(rawValue: d.string(forKey: "iconStyle") ?? "") ?? .original
         showLabels = d.bool(forKey: "showLabels")
         groupHidden = d.bool(forKey: "groupHidden")
