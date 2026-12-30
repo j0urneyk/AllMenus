@@ -13,7 +13,12 @@ struct IconImage {
 /// so items later hidden behind the notch still show their real icon.
 final class IconCache {
     static let shared = IconCache()
+    private let lock = NSLock()
     private var mem: [String: IconImage] = [:]
+    private func remembered(_ key: String) -> IconImage? { lock.withLock { mem[key] } }
+    private func remember(_ key: String, _ i: IconImage) { lock.withLock { mem[key] = i } }
+    private var refreshed = Date.distantPast
+    nonisolated(unsafe) private static var appIcons: [String: IconImage] = [:]
     let dir: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         let d = caches.appendingPathComponent("AllMenus/icons-v2")
@@ -42,24 +47,30 @@ final class IconCache {
     }
 
     func cached(_ item: MenuExtra) -> IconImage? {
-        if let i = mem[item.cacheKey] { return i }
+        if let i = remembered(item.cacheKey) { return i }
         guard let src = CGImageSourceCreateWithURL(file(item.cacheKey) as CFURL, nil),
               let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         let i = IconCache.make(cg, mono: Matting.isMono(cg))
-        mem[item.cacheKey] = i
+        remember(item.cacheKey, i)
         return i
     }
 
     static var canCapture: Bool { Permissions.screenCapture }
 
     /// Captures every item that is drawn somewhere right now; calls back on main when done.
-    func refresh(_ items: [MenuExtra], done: @escaping @Sendable () -> Void) {
-        guard IconCache.canCapture else { done(); return }
+    /// - Parameter maxAge: nothing is done when that was done less than this many seconds ago.
+    /// - Parameter done: told whether any picture changed.
+    func refresh(_ items: [MenuExtra], maxAge: TimeInterval = 0, done: @escaping @Sendable (Bool) -> Void) {
+        guard IconCache.canCapture, Date().timeIntervalSince(refreshed) >= maxAge else { done(false); return }
+        refreshed = Date()
         let wanted = items.compactMap { i in i.captureRect.map { (i.cacheKey, $0, i.captureDimmed) } }
-        guard !wanted.isEmpty else { done(); return }
+        guard !wanted.isEmpty else { done(false); return }
         Task {
-            defer { DispatchQueue.main.async(execute: done) }
+            var changed = false
+            defer { let c = changed; DispatchQueue.main.async { done(c) } }
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
+            // Without our own windows: the shelf may have opened by now, and its shadow falls on the menu bar.
+            let own = content.applications.filter { $0.processID == getpid() }
             for d in content.displays {
                 let db = CGDisplayBounds(d.displayID)
                 // Clip to the display: the rightmost item's window can stick out past the screen edge.
@@ -73,7 +84,7 @@ final class IconCache {
                 cfg.width = Int(local.width * 2); cfg.height = Int(local.height * 2)
                 cfg.showsCursor = false
                 guard let img = try? await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(display: d, excludingWindows: []), configuration: cfg) else { continue }
+                    contentFilter: SCContentFilter(display: d, excludingApplications: own, exceptingWindows: []), configuration: cfg) else { continue }
                 let sx = CGFloat(img.width) / local.width, sy = CGFloat(img.height) / local.height
                 for (key, r, dim) in mine {
                     // Never let a dimmed capture (inactive display) replace a crisp one.
@@ -81,13 +92,19 @@ final class IconCache {
                        !FileManager.default.fileExists(atPath: dimMarker(key).path) { continue }
                     let c = CGRect(x: (r.minX - strip.minX) * sx, y: (r.minY - strip.minY) * sy, width: r.width * sx, height: r.height * sy)
                     guard let crop = img.cropping(to: c.integral), let m = Matting.matte(crop) else { continue }
+                    if !dim, let old = remembered(key), old.mono == m.mono,
+                       let o = old.image.cgImage(forProposedRect: nil, context: nil, hints: nil), Matting.same(o, m.image) {
+                        try? FileManager.default.removeItem(at: dimMarker(key))
+                        continue
+                    }
+                    changed = true
                     if let dest = CGImageDestinationCreateWithURL(file(key) as CFURL, "public.png" as CFString, 1, nil) {
                         CGImageDestinationAddImage(dest, m.image, nil); CGImageDestinationFinalize(dest)
                     }
                     if dim { FileManager.default.createFile(atPath: dimMarker(key).path, contents: nil) }
                     else { try? FileManager.default.removeItem(at: dimMarker(key)) }
                     let icon = IconCache.make(m.image, mono: m.mono)
-                    await MainActor.run { self.mem[key] = icon }
+                    remember(key, icon)
                 }
             }
         }
@@ -97,7 +114,7 @@ final class IconCache {
     func refreshSync(_ items: [MenuExtra]) {
         final class Flag: @unchecked Sendable { var done = false }   // set and read on the main thread only
         let flag = Flag()
-        refresh(items) { flag.done = true }
+        refresh(items) { _ in flag.done = true }
         while !flag.done { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
     }
 
@@ -118,8 +135,21 @@ final class IconCache {
                 return IconImage(image: img, mono: true)
             }
         }
-        guard let icon = item.appIcon?.copy() as? NSImage else { return nil }
-        icon.size = NSSize(width: 18, height: 18)
-        return IconImage(image: icon, mono: false)
+        let key = item.bundleID ?? item.appName
+        if let i = appIcons[key] { return i }
+        guard let icon = item.appIcon else { return nil }
+        // Drawn once at the size it is shown (18 pt, @2x): the icon itself holds pictures of every size, up to 1024 px.
+        let px = 36
+        guard let c = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        icon.draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cg = c.makeImage() else { return nil }
+        let i = IconImage(image: NSImage(cgImage: cg, size: NSSize(width: 18, height: 18)), mono: false)
+        appIcons[key] = i
+        return i
     }
 }

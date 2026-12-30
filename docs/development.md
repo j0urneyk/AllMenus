@@ -2,9 +2,9 @@
 
 ## Requirements
 - macOS 14 or later (Liquid Glass shelf style needs macOS 26), Apple silicon
-- Xcode command line tools (`swiftc`, `codesign`, `iconutil`), Python 3
+- Xcode command line tools (`swiftc`, `clang`, `codesign`, `iconutil`), Python 3
 
-There is no Xcode project: `build.sh` compiles `Sources/*.swift` with `swiftc` and assembles the app bundle.
+There is no Xcode project: `build.sh` compiles `Sources/*.swift` with `swiftc` and `Agent/main.c` with `clang`, and assembles the app bundle with both programs in it.
 
 ## Build
 ```bash
@@ -39,13 +39,17 @@ This creates a self-signed **"All Menus Local Signing"** certificate (valid for 
 | `Sources/ShelfController.swift` | The shelf window: placement, open/close morph, mask, keyboard, auto-dismiss |
 | `Sources/ShelfView.swift` | SwiftUI content: shelf path, grid and list layouts, search, caret |
 | `Sources/FlyTo.swift` | The flight of a picked icon to the menu bar or into the notch |
-| `Sources/Triggers.swift` | Global shortcut, notch hover and click |
+| `Agent/main.c` | The program that is always running: notch hover and click, global shortcut, starting the panel |
+| `Sources/PanelLink.swift` | The panel's side of the socket to it, and when the panel quits |
+| `Sources/SessionMemory.swift` | What was learned about items and has to outlive the panel process |
+| `Sources/Triggers.swift` | Where the notch is |
 | `Sources/Settings.swift` | Preferences, shortcut model, Korean composition and search |
 | `Sources/SettingsWindow.swift`, `Sources/Onboarding.swift`, `Sources/Permissions.swift` | Settings window, permission guide, permission helpers |
 | `Sources/L10n.swift` | `L()` for localized text |
 | `Sources/DemoContent.swift`, `Sources/DemoRecorder.swift` | Made-up items and the GIF recorder for documentation |
 | `Sources/SelfTest.swift`, `Sources/BuiltinSuite.swift`, `Sources/FrameMeter.swift`, `Sources/HoverBench.swift`, `Sources/LayoutBench.swift`, `Sources/ScrollBench.swift` | Verification tools (see [testing.md](testing.md)) |
 | `Tests/fixture.swift` | Test app that adds status items of known shape, or overfills the menu bar |
+| `Tests/openjudge.c`, `Tests/notchjudge.c` | Measure the opening and the notch from outside the app |
 | `Tools/` | Icon generator, translations, localization checker, signing-certificate script |
 
 ## Localization
@@ -71,7 +75,11 @@ Images in `docs/images` are made from **demo items** (never the apps on the mach
 | Variable | Effect |
 |---|---|
 | `AM_DEMO=1` | Demo items instead of the real menu bar |
-| `AM_TIMING=1` | Print how long each step of opening takes |
+| `AM_TIMING=1` | Print how long each step of starting and opening takes, and what the agent sees and sends |
+| `AM_HOTKEY=<key code>,<Carbon modifiers>` | Another shortcut, without changing the setting (80,6912 is ⌃⌥⇧⌘F19) |
+| `AM_NO_NOTCH=1` | The notch opens nothing, so a copy under test doesn't answer along with the installed app |
+| `AM_LINGER=<seconds>` | How long the panel stays with nothing to do (15) |
+| `AM_POLL=1` | Watch the notch without the window server's functions |
 | `AM_NOSHADOW`, `AM_NOCONTENT`, `AM_KEEPORDERED`, `AM_SIMPLEMORPH` | Experiments used to rule out causes of dropped frames (no shadow, no content, keep the window ordered in, single-stage morph) |
 | `AM_CLICK_LOG=1` | Print how each item was opened |
 | `AM_PROBE_MS` | How long `--openprobe` keeps the shelf open |

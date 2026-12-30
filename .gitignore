@@ -1,6 +1,8 @@
 # Build output
 *.app/
 Tests/fixture
+Tests/openjudge
+Tests/notchjudge
 __pycache__/
 
 # Generated at build time from Tools/strings.py

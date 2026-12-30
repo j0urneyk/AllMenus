@@ -188,7 +188,7 @@ struct ShortcutRecorder: View {
 
     private func start() {
         recording = true
-        HotKey.shared.register(nil)   // so the current shortcut can be pressed again
+        PanelLink.shared.tell("r")   // so the current shortcut can be pressed again
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
             if e.keyCode == 53 { stop(); return nil }   // esc cancels
             let mods = KeyCombo.carbon(from: e.modifierFlags)
@@ -202,8 +202,7 @@ struct ShortcutRecorder: View {
     private func stop() {
         recording = false
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
-        let s = Settings.shared
-        HotKey.shared.register(s.hotkeyEnabled ? s.hotkey : nil)
+        PanelLink.shared.tell("p")
     }
 }
 

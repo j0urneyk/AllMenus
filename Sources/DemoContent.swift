@@ -58,7 +58,7 @@ enum DemoContent {
     static func items() -> [MenuExtra] {
         (0..<count).map { i in
             let entry = catalog[i % catalog.count], round = i / catalog.count
-            return MenuExtra(pid: pid_t(-1 - i), appName: round == 0 ? entry.0 : "\(entry.0) \(round + 1)", bundleID: "demo.\(i)", appIcon: nil,
+            return MenuExtra(pid: pid_t(-1 - i), appName: round == 0 ? entry.0 : "\(entry.0) \(round + 1)", bundleID: "demo.\(i)", app: nil,
                       element: AXUIElementCreateApplication(0), index: i, title: "", detail: "",
                       frame: CGRect(x: 900 + i * 40, y: 4, width: 32, height: 24),
                       hidden: entry.2, hiddenHere: entry.2, captureRect: nil, captureDimmed: false)
@@ -73,11 +73,14 @@ enum DemoContent {
         return IconImage(image: symbol(name), mono: true)
     }
 
+    nonisolated(unsafe) private static var drawn: [String: IconImage] = [:]
     static func icons(for items: [MenuExtra]) -> [String: IconImage] {
-        Dictionary(uniqueKeysWithValues: items.enumerated().map { i, item in
+        if drawn.count == items.count { return drawn }
+        drawn = Dictionary(uniqueKeysWithValues: items.enumerated().map { i, item in
             let entry = catalog[i % catalog.count]
             return (item.id, IconImage(image: entry.1(), mono: entry.3))
         })
+        return drawn
     }
 }
 

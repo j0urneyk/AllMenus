@@ -6,7 +6,8 @@ struct MenuExtra {
     let pid: pid_t
     let appName: String
     let bundleID: String?
-    let appIcon: NSImage?
+    /// The app itself. Its icon is only fetched when asked for: a picture of every size takes 350 KB and up.
+    let app: NSRunningApplication?
     let element: AXUIElement
     let index: Int
     let title: String
@@ -14,7 +15,7 @@ struct MenuExtra {
     /// Global frame, top-left origin (CG / AX coordinates).
     let frame: CGRect
     /// True when macOS does not draw it in the active menu bar (behind the notch / overflowed).
-    let hidden: Bool
+    var hidden: Bool
     /// Same question for the display the shelf is shown on (the one the user is looking at).
     let hiddenHere: Bool
     /// An on-screen menu bar rect (any display) where this item is currently drawn, for icon capture.
@@ -34,6 +35,8 @@ struct MenuExtra {
         let label = !title.isEmpty ? title : String(detail.split(separator: ",").first ?? "")
         return "\(bundleID ?? appName)#\(label.isEmpty ? String(index) : label)"
     }
+
+    var appIcon: NSImage? { app?.icon }
 
     var isSystem: Bool {
         guard let b = bundleID else { return false }
@@ -71,19 +74,19 @@ enum MenuExtras {
 
     /// Status items are only drawn to the right of the notch. The window server's on-screen flag alone isn't
     /// enough: an item that was shown and then pushed back behind the notch keeps the flag.
-    private static func behindNotch(_ r: CGRect) -> Bool {
-        NSScreen.screens.contains { s in
-            guard s.safeAreaInsets.top > 0, let right = s.auxiliaryTopRightArea else { return false }
-            let d = cgBounds(s)
+    private static func behindNotch(_ r: CGRect, _ notches: [(display: CGRect, notch: CGRect)]) -> Bool {
+        notches.contains { n in
             // A status window has 8 points of padding around what it draws: one starting just left of the notch's edge still
             // draws right of it.
-            return abs(r.minY - d.minY) < 2 && r.midX >= d.minX && r.midX <= d.maxX && r.minX + 7 < d.minX + (right.minX - s.frame.minX)
+            abs(r.minY - n.notch.minY) < 2 && r.midX >= n.display.minX && r.midX <= n.display.maxX && r.minX + 7 < n.notch.maxX
         }
     }
 
     /// Menu-bar-sized windows at the status layer, grouped by display, each group sorted right-to-left.
     static func statusWindowsByDisplay() -> [(display: CGRect, windows: [StatusWindow])] {
         let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let displays = displayBounds()
+        let notches = (Notches.current ?? []).compactMap { n in displays.first { $0.contains(CGPoint(x: n.midX, y: n.midY)) }.map { ($0, n) } }
         var all: [StatusWindow] = []
         for w in info {
             guard (w[kCGWindowLayer as String] as? Int) == 25,
@@ -92,11 +95,11 @@ enum MenuExtras {
                   r.height > 0, r.height < 50 else { continue }
             all.append(StatusWindow(id: w[kCGWindowNumber as String] as? CGWindowID ?? 0,
                                     frame: r,
-                                    onScreen: (w[kCGWindowIsOnscreen as String] as? Bool ?? false) && !behindNotch(r),
+                                    onScreen: (w[kCGWindowIsOnscreen as String] as? Bool ?? false) && !behindNotch(r, notches),
                                     placed: w[kCGWindowIsOnscreen as String] as? Bool ?? false,
                                     name: w[kCGWindowName as String] as? String ?? ""))
         }
-        return displayBounds().compactMap { d in
+        return displays.compactMap { d in
             let ws = all.filter { abs($0.frame.minY - d.minY) < 2 && $0.frame.midX >= d.minX - 400 && $0.frame.midX <= d.maxX + 400 }
             return ws.isEmpty ? nil : (d, ws.sorted { $0.frame.maxX > $1.frame.maxX })
         }
@@ -110,16 +113,30 @@ enum MenuExtras {
 
     /// - Parameter viewDisplay: CG bounds of the display the user is looking at; `hiddenHere` is judged there.
     static func enumerate(viewDisplay: CGRect? = nil) -> [MenuExtra] {
-        let groups = statusWindowsByDisplay()
+        // Known before anything is read on other threads: finding out takes the main thread, which may be waiting here.
+        if Notches.current == nil { if Thread.isMainThread { Notches.update() } else { DispatchQueue.main.sync { Notches.update() } } }
         let displays = displayBounds()
         let me = ProcessInfo.processInfo.processIdentifier
-        var out: [MenuExtra] = []
-
-        for app in NSWorkspace.shared.runningApplications where app.processIdentifier != me {
+        // The window list and the apps' answers don't depend on each other: the first is read alongside.
+        nonisolated(unsafe) var groups: [(display: CGRect, windows: [StatusWindow])] = []
+        let windowsRead = DispatchGroup()
+        windowsRead.enter()
+        DispatchQueue.global(qos: .userInteractive).async { groups = statusWindowsByDisplay(); windowsRead.leave() }
+        // All apps are asked at the same time: nearly all of the time is spent waiting for their answers, and one that is
+        // slow to answer (up to 0.25 s) holds up nobody else.
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.processIdentifier != me && $0.processIdentifier > 0 }
+        let lock = NSLock()
+        nonisolated(unsafe) var found = [[MenuExtra]](repeating: [], count: apps.count)
+        DispatchQueue.concurrentPerform(iterations: apps.count) { n in
+            let app = apps[n]
+            var out: [MenuExtra] = []
+            defer { if !out.isEmpty { lock.withLock { found[n] = out } } }
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(appEl, 0.25)
-            guard let bar = attr(appEl, "AXExtrasMenuBar") else { continue }
+            guard let bar = attr(appEl, "AXExtrasMenuBar") else { return }
             let kids = attr(bar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            guard !kids.isEmpty else { return }
+            windowsRead.wait()
             for (i, k) in kids.enumerated() {
                 var p = CGPoint.zero, s = CGSize.zero
                 if let v = attr(k, kAXPositionAttribute) { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
@@ -133,7 +150,7 @@ enum MenuExtras {
                     $0.minX <= frame.midX && frame.midX <= $0.maxX + 400 && frame.minY >= $0.minY - 0.5 && frame.maxY <= $0.minY + 40
                 }) else {
                     var off = MenuExtra(pid: app.processIdentifier, appName: app.localizedName ?? app.bundleIdentifier ?? "?",
-                                        bundleID: app.bundleIdentifier, appIcon: app.icon, element: k, index: i,
+                                        bundleID: app.bundleIdentifier, app: app, element: k, index: i,
                                         title: attr(k, kAXTitleAttribute) as? String ?? "",
                                         detail: (attr(k, kAXDescriptionAttribute) as? String) ?? (attr(k, kAXHelpAttribute) as? String) ?? "",
                                         frame: .zero, hidden: true, hiddenHere: true, captureRect: nil, captureDimmed: false)
@@ -176,7 +193,7 @@ enum MenuExtras {
                     pid: app.processIdentifier,
                     appName: app.localizedName ?? app.bundleIdentifier ?? "?",
                     bundleID: app.bundleIdentifier,
-                    appIcon: app.icon,
+                    app: app,
                     element: k,
                     index: i,
                     title: attr(k, kAXTitleAttribute) as? String ?? "",
@@ -189,7 +206,8 @@ enum MenuExtras {
             }
         }
         // Same order as the menu bar: left to right.
-        return out.sorted { $0.frame.minX < $1.frame.minX }
+        windowsRead.wait()
+        return found.flatMap { $0 }.sorted { $0.frame.minX < $1.frame.minX }
     }
 
     /// IDs of on-screen windows that look like an opened menu or popover (not the menu bar icons themselves).
@@ -202,7 +220,8 @@ enum MenuExtras {
             let layer = w[kCGWindowLayer as String] as? Int ?? 0
             guard layer != 25 || r.height > 50 else { return nil }
             // Our own windows (the shelf, the flying icon) are never "the menu that opened".
-            if (w[kCGWindowOwnerPID as String] as? pid_t) == ProcessInfo.processInfo.processIdentifier { return nil }
+            let owner = w[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            if owner == ProcessInfo.processInfo.processIdentifier || (PanelLink.active && owner == getppid()) { return nil }
             if let pids, !pids.contains(w[kCGWindowOwnerPID as String] as? pid_t ?? 0) { return nil }
             return w[kCGWindowNumber as String] as? CGWindowID
         })
@@ -234,53 +253,65 @@ extension MenuExtra: Identifiable {
     var searchText: String { [appName, title, detail, shortName, bundleID ?? ""].joined(separator: " ") }
 }
 
-/// Menu bar items read ahead of time on a background thread, so opening the shelf never waits on
-/// ~40 ms of Accessibility round-trips to every running app (measured: that was the source of the
-/// dropped frames at the start of the opening animation).
+/// The menu bar items, read on a background thread ahead of an opening (the pointer has reached the notch, the shortcut's
+/// modifiers are down), so opening the shelf doesn't wait for the running apps to answer.
 final class ItemsCache {
     static let shared = ItemsCache()
-    private let queue = DispatchQueue(label: "allmenus.items", qos: .userInitiated)
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "allmenus.items", qos: .userInteractive)
+    private let state = NSCondition()
     private var cached: [MenuExtra] = []
     private var cachedFor: CGRect?
     private var stamp = Date.distantPast
-    private var inFlight = false
-    private var timer: Timer?
+    private var inFlight: CGRect?
+    private var waiting: [() -> Void] = []
 
-    func startPeriodicRefresh(every seconds: TimeInterval = 5) {
-        // Judge "hidden" for the display under the pointer, where the shelf would open.
-        func display() -> CGRect? {
-            NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }.map(MenuExtras.cgBounds)
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { [weak self] _ in self?.prefetch(for: display()) }
-        prefetch(for: display())
+    /// The display under the pointer, where the shelf would open. Callable from any thread, before AppKit is up.
+    static func displayUnderPointer() -> CGRect? {
+        guard let p = CGEvent(source: nil)?.location else { return nil }
+        return MenuExtras.displayBounds().first { $0.contains(p) }
     }
 
-    /// Kick off a background read (no-op if one is running).
-    func prefetch(for display: CGRect?) {
-        lock.lock()
-        if inFlight { lock.unlock(); return }
-        inFlight = true
-        lock.unlock()
-        queue.async { [weak self] in
+    /// Reads the items in the background unless that was done just now; `done` is called on the main thread.
+    func prefetch(for display: CGRect?, maxAge: TimeInterval = 0, done: (() -> Void)? = nil) {
+        state.lock()
+        if cachedFor == display, Date().timeIntervalSince(stamp) < maxAge {
+            state.unlock()
+            if let done { DispatchQueue.main.async(execute: done) }
+            return
+        }
+        if let done { waiting.append(done) }
+        if inFlight != nil { state.unlock(); return }
+        inFlight = display ?? .null
+        state.unlock()
+        queue.async { [self] in
+            let t0 = CACurrentMediaTime()
             let items = MenuExtras.enumerate(viewDisplay: display)
-            guard let self else { return }
-            self.lock.lock()
-            self.cached = items; self.cachedFor = display; self.stamp = Date(); self.inFlight = false
-            self.lock.unlock()
+            let t1 = CACurrentMediaTime()
+            for i in items { _ = IconCache.shared.cached(i) }   // from disk, once per process
+            if ProcessInfo.processInfo.environment["AM_TIMING"] != nil {
+                FileHandle.standardError.write(String(format: "%.1f items: read in %.1f ms, pictures %.1f ms\n", t0 * 1000, (t1 - t0) * 1000, (CACurrentMediaTime() - t1) * 1000).data(using: .utf8)!)
+            }
+            state.lock()
+            cached = items; cachedFor = display; stamp = Date(); inFlight = nil
+            let w = waiting; waiting = []
+            state.broadcast()
+            state.unlock()
+            if !w.isEmpty { DispatchQueue.main.async { w.forEach { $0() } } }
         }
     }
 
-    /// Items for showing now: the prefetched list when fresh enough and judged for the same display,
-    /// otherwise a synchronous read (first use, or the cache is stale).
-    func items(for display: CGRect?, maxAge: TimeInterval = 6) -> (items: [MenuExtra], fresh: Bool) {
-        lock.lock()
-        let ok = !cached.isEmpty && Date().timeIntervalSince(stamp) < maxAge && cachedFor == display
+    /// Items for showing now: those read ahead when fresh enough and judged for the same display (waiting for a read under
+    /// way), otherwise a synchronous read.
+    func items(for display: CGRect?, maxAge: TimeInterval = 6) -> [MenuExtra] {
+        state.lock()
+        // The notch may have to be looked up on the main thread by that read (only the very first one): then don't wait here.
+        if Notches.current != nil { while inFlight == (display ?? .null) { state.wait() } }
+        let ok = Date().timeIntervalSince(stamp) < maxAge && cachedFor == display
         let c = cached
-        lock.unlock()
-        if ok { return (c, true) }
+        state.unlock()
+        if ok { return c }
         let items = MenuExtras.enumerate(viewDisplay: display)
-        lock.lock(); cached = items; cachedFor = display; stamp = Date(); lock.unlock()
-        return (items, false)
+        state.lock(); cached = items; cachedFor = display; stamp = Date(); state.unlock()
+        return items
     }
 }

@@ -4,7 +4,6 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let shelf = ShelfController()
-    var notch: NotchTrigger?
     var subs = Set<AnyCancellable>()
     var suite: BuiltinSuite?
     var recorder: DemoRecorder?
@@ -21,17 +20,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let i = args.firstIndex(of: "--style"), i + 1 < args.count, let st = PanelStyle(rawValue: args[i + 1]) { s.panelStyle = st }
 
         shelf.onSettings = { SettingsWindow.shared.show() }
-        HotKey.shared.handler = { [weak self] in self?.shelf.toggle() }
-        s.$hotkey.combineLatest(s.$hotkeyEnabled)
-            .sink { combo, on in HotKey.shared.register(on ? combo : nil) }
-            .store(in: &subs)
-        notch = NotchTrigger { [weak self] byHover in self?.shelf.show(byHover: byHover) }
-        ItemsCache.shared.startPeriodicRefresh()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.shelf.prewarm() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in Notches.update() }
+        if PanelLink.active { return }   // under way already, see startPanel
 
-        // Warm the icon cache, then refresh it every few minutes while idle.
-        IconCache.shared.refresh(MenuExtras.enumerate()) {}
-        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in IconCache.shared.refresh(MenuExtras.enumerate()) {} }
+        // From here on: run directly, for tests and tools (no agent, so neither the notch nor the shortcut opens anything).
+        Notches.update()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.shelf.prewarm() }
+        if !DemoContent.enabled { IconCache.shared.refresh(MenuExtras.enumerate()) { _ in } }
 
         if args.contains("--onboarding") || !s.onboardingDone || !Permissions.accessibility {
             OnboardingWindow.shared.show()
@@ -133,7 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let name = args[i + 1].lowercased()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 guard let it = MenuExtras.enumerate().first(where: { $0.displayName.lowercased().contains(name) }) else { print("no item"); exit(1) }
-                let hidden = MenuExtra(pid: it.pid, appName: it.appName, bundleID: it.bundleID, appIcon: it.appIcon, element: it.element,
+                let hidden = MenuExtra(pid: it.pid, appName: it.appName, bundleID: it.bundleID, app: it.app, element: it.element,
                                        index: it.index, title: it.title, detail: it.detail, frame: it.frame, hidden: true, hiddenHere: true,
                                        captureRect: it.captureRect, captureDimmed: it.captureDimmed)
                 let m = NSEvent.mouseLocation
@@ -277,6 +272,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Started by the agent because something is about to be shown (or once, when All Menus starts).
+    /// Called before the app has finished launching: the shelf doesn't need that, and it takes another 25 ms.
+    func startPanel() {
+        startMark("controller")
+        shelf.onSettings = { SettingsWindow.shared.show() }
+        let link = PanelLink.shared
+        link.busy = { [shelf] in
+            shelf.isBusy || NSApp.modalWindow != nil || MenuBarSwitchState.shared.pending != nil
+                || NSApp.windows.contains { ($0.isVisible || $0.isMiniaturized) && $0.styleMask.contains(.titled) }
+        }
+        link.handler = { [shelf] what in
+            switch what {
+            case "w": shelf.getReady()
+            case "u": shelf.standDown()
+            case "h": shelf.show(byHover: true)
+            case "c": shelf.notchClicked()
+            case "k": shelf.toggle()
+            case "s": SettingsWindow.shared.show()
+            case "l":
+                if !Settings.shared.onboardingDone || !Permissions.accessibility { OnboardingWindow.shared.show() }
+                if !DemoContent.enabled { ItemsCache.shared.prefetch(for: ItemsCache.displayUnderPointer(), maxAge: 5) {
+                    IconCache.shared.refresh(ItemsCache.shared.items(for: ItemsCache.displayUnderPointer(), maxAge: 30)) { _ in }
+                } }
+                link.tell("p")   // the preferences may just have been moved over from the app's previous name
+            case "d": Notches.update()
+            default: break
+            }
+        }
+        link.start()
+        // What the agent acts on (which triggers are on, the delay, the shortcut) is read by it from the same preferences.
+        Settings.shared.objectWillChange.debounce(for: .seconds(0.15), scheduler: DispatchQueue.main).sink {
+            CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+            link.tell("p")
+        }.store(in: &subs)
+        startMark("commands done")
+        DispatchQueue.main.async { Notches.update() }
+    }
+
+    /// Asked to quit (⌘Q, or another app's request, which reaches either process): that means All Menus, not just this part.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        PanelLink.shared.tell("q")
+        return .terminateNow
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Opening the app again (Finder, Spotlight) shows the settings, since there is no Dock icon or menu bar item.
         SettingsWindow.shared.show()
@@ -284,7 +323,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// AM_TIMING: how far the start of the process has come, in ms since it was created.
+func startMark(_ what: String) {
+    guard ProcessInfo.processInfo.environment["AM_TIMING"] != nil else { return }
+    var i = proc_bsdinfo(), now = timeval()
+    proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &i, Int32(MemoryLayout<proc_bsdinfo>.size)); gettimeofday(&now, nil)
+    let ms = (Double(now.tv_sec) - Double(i.pbi_start_tvsec)) * 1000 + (Double(now.tv_usec) - Double(i.pbi_start_tvusec)) / 1000
+    FileHandle.standardError.write(String(format: "%.1f start: %@ after %.1f ms\n", CACurrentMediaTime() * 1000, what, ms).data(using: .utf8)!)
+}
+
 let args = CommandLine.arguments
+if PanelLink.active {
+    startMark("main")
+    // AppKit takes about 45 ms to start, on this thread. Meanwhile, on others: what the first layout needs from disk (the
+    // system font, the symbols) and the menu bar items.
+    DispatchQueue.global(qos: .userInteractive).async {
+        for (size, weight) in [(13.0, NSFont.Weight.regular), (12, .regular), (11, .medium), (10.5, .semibold)] {
+            _ = ("Aa가" as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)])  // ko-data
+        }
+        _ = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+}
 if let i = args.firstIndex(of: "--render-ui"), i + 1 < args.count {
     // Renders every screen into PNGs without showing anything or taking focus: an off-screen window
     // per view, drawn with cacheDisplay. Language follows -AppleLanguages, e.g. -AppleLanguages "(en)".
@@ -351,9 +410,10 @@ if args.contains("--right-click-test") {
         func pass(_ fractions: [CGFloat]) {
             guard let fr = fractions.first else {
                 print("\(total - failed)/\(total) points hit the right item (\(hidden) points on items out of view hit nothing, as they should)")
-                print(failed == 0 ? "RESULT PASS" : "RESULT FAIL")
+                let ok = failed == 0 && total > 0   // nothing checked is no pass
+                print(ok ? "RESULT PASS" : "RESULT FAIL")
                 shelf.close(animated: false)
-                exit(failed == 0 ? 0 : 1)
+                exit(ok ? 0 : 1)
             }
             shelf.scrollForTest(to: shelf.maxScrollOffsetForTest * fr)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -389,6 +449,40 @@ if args.contains("--right-click-test") {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             pass(shelf.maxScrollOffsetForTest > 0 ? [0, 0.5, 1] : [0])
         }
+    }
+    app.run()
+}
+if args.contains("--saved-click-test") {
+    // With "Tests/fixture clicktypes <log> monitor view" running: opens each item by a real click, which is remembered the way it is
+    // between two runs of the panel process (as saved data), then twice more as if it were hidden: by the remembered click alone.
+    let app = NSApplication.shared
+    let items = MenuExtras.enumerate().filter { $0.appName == "fixture" }
+    guard !items.isEmpty else { print("the test fixture isn't running"); exit(1) }
+    DispatchQueue.global().async {
+        var failed = 0
+        for var item in items {
+            guard !item.hidden else { print("skip", item.displayName, "is really hidden (no room in the menu bar): run with fewer items"); continue }
+            for (n, how) in ["a real click", "the remembered click", "the remembered click again"].enumerated() {
+                item.hidden = n > 0
+                let before = MenuExtras.popupWindowIDs(of: [item.pid])
+                MenuExtras.press(item)
+                var opened = false
+                let end = Date().addingTimeInterval(3)
+                while !opened && Date() < end { usleep(20_000); opened = !MenuExtras.popupWindowIDs(of: [item.pid]).subtracting(before).isEmpty }
+                failed += opened ? 0 : 1
+                print(opened ? "ok  " : "FAIL", item.displayName, "by", how)
+                usleep(700_000)   // the address of a real click is known after 0.4 s
+                SelfTest.closePopups()
+                // Gone before the next one: a popover may come back as the very same window.
+                let gone = Date().addingTimeInterval(1)
+                while !MenuExtras.popupWindowIDs(of: [item.pid]).subtracting(before).isEmpty && Date() < gone { usleep(50_000) }
+                // One that ignores Escape closes when its item is picked again.
+                if !MenuExtras.popupWindowIDs(of: [item.pid]).subtracting(before).isEmpty { MenuExtras.press(item); usleep(700_000) }
+                usleep(300_000)
+            }
+        }
+        print(failed == 0 ? "RESULT PASS" : "RESULT FAIL")
+        exit(failed == 0 ? 0 : 1)
     }
     app.run()
 }
@@ -613,7 +707,7 @@ if args.contains("--route-test") {
     guard let scr = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }), let notch = NotchTrigger.notchRect(on: scr) else { print("no notch"); exit(1) }
     let H = NSScreen.screens[0].frame.maxY
     func item(_ x: CGFloat, _ w: CGFloat, hidden: Bool) -> MenuExtra {
-        MenuExtra(pid: 0, appName: "t", bundleID: nil, appIcon: nil, element: AXUIElementCreateApplication(0), index: 0, title: "", detail: "",
+        MenuExtra(pid: 0, appName: "t", bundleID: nil, app: nil, element: AXUIElementCreateApplication(0), index: 0, title: "", detail: "",
                   frame: CGRect(x: x, y: H - scr.frame.maxY + 4.5, width: w, height: 24), hidden: hidden, hiddenHere: hidden,
                   captureRect: nil, captureDimmed: false)
     }
@@ -702,8 +796,12 @@ if args.contains("--list") || args.contains("--selftest") || args.contains("--ma
     SelfTest.run(args)
     exit(0)
 }
+// Read the menu bar while AppKit starts: an opening follows in about a tenth of a second.
+if PanelLink.active && !DemoContent.enabled && Notches.current != nil { ItemsCache.shared.prefetch(for: ItemsCache.displayUnderPointer()) }
 let app = NSApplication.shared
+if PanelLink.active { startMark("AppKit") }
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
+if PanelLink.active { delegate.startPanel() }
 app.run()

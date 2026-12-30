@@ -30,6 +30,35 @@ AM="./All Menus.app/Contents/MacOS/AllMenus"
 | `"$AM" --language-test <folder>` | Switches the language while windows stay open: the text changes, the choice is stored where macOS expects it, and "Same as macOS" removes it again |
 | `python3 Tools/check_l10n.py` | Translations complete, format specifiers matching, no Korean outside the Korean-language feature |
 
+## Memory, CPU and opening time
+The parts of `openjudge` and `notchjudge` that matter know nothing about the app's insides, so any two versions can be compared:
+```bash
+clang -O2 Tests/openjudge.c -o Tests/openjudge -framework Carbon
+clang -O2 Tests/notchjudge.c -o Tests/notchjudge -framework ApplicationServices
+open -n --env AM_DEMO=1 --env AM_HOTKEY=80,6912 --env AM_NO_NOTCH=1 "All Menus.app"
+Tests/openjudge <agent's pid> key 12        # shortcut pressed → window visible (add --env AM_LINGER=1 and a pause of 3 for a panel that isn't running)
+Tests/openjudge <agent's pid> hover 6       # pointer enters the notch → window visible (moves the pointer; without AM_NO_NOTCH)
+Tests/notchjudge 200                        # with AM_TIMING=1: every visit to the notch is seen
+"$AM" --saved-click-test                    # with "Tests/fixture clicktypes <log> monitor" running: a remembered click survives being saved
+```
+A version without `AM_HOTKEY` (up to 0.3.0) takes the shortcut as an argument: `--args -hotkey "<…JSON of KeyCombo in hex…>"`.
+
+MacBook with an M5, 2026-12-29, shelf as a list:
+
+| | 0.3.0 | Two processes |
+|---|---|---|
+| Resident memory | 62 MB (after a week) | 4–5 MB, and 30–40 MB more for 15 s after a use |
+| Closed, in use for 3 minutes, both at the same time: CPU | 2,330 ms | 15 ms |
+| … wakeups | 8,688 | 1 |
+| … energy | 616 mJ | 4 mJ |
+| Shortcut → visible, 11 items | 72 ms | 7.6 ms; panel not running 55 ms |
+| Shortcut → visible, 33 items | 109 ms | 7.8 ms; panel not running 61 ms |
+| Shortcut → visible, a real menu bar | 71 ms | 6.6 ms; panel not running 64 ms |
+| Pointer enters the notch → visible (0.1 s of it is the hover delay) | 188 ms | 110 ms; panel not running 157 ms |
+| CPU for opening and closing once, 33 items | 0.65 s | 0.11 s; with starting and quitting the panel 0.25 s |
+
+The three minutes were measured with `AM_NO_NOTCH=1` for the new version, so both could run at once; 200 visits to the notch took its agent 0.14 s of CPU.
+
 ## Test fixture
 `Tests/fixture.swift` is a tiny app that adds status items to the menu bar:
 ```bash

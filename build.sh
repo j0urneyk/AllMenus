@@ -13,7 +13,10 @@ cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 python3 Tools/strings.py >/dev/null
 rm -rf "$APP/Contents/Resources/en.lproj" "$APP/Contents/Resources/ko.lproj"
 cp -R Resources/en.lproj Resources/ko.lproj "$APP/Contents/Resources/"
-swiftc -O -swift-version 5 -target arm64-apple-macos14.0 Sources/*.swift -o "$APP/Contents/MacOS/AllMenus"
+# Two programs: a small one that is always running (Agent), and the one with the user interface, started when needed.
+swiftc -O -swift-version 5 -target arm64-apple-macos14.0 Sources/*.swift -o "$APP/Contents/MacOS/AllMenusPanel" &
+clang -Os -Wall -Wno-deprecated-declarations -target arm64-apple-macos14.0 Agent/main.c -o "$APP/Contents/MacOS/AllMenus" -framework Carbon
+wait $!
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -29,6 +32,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleLocalizations</key><array><string>en</string><string>ko</string></array>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>LSEnvironment</key><dict><key>MallocSpaceEfficient</key><string>1</string></dict>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
@@ -37,9 +41,11 @@ PLIST
 # Without it, fall back to ad-hoc signing (permissions must then be re-enabled after every build).
 ID=$(security find-identity -p codesigning 2>/dev/null | awk '/"All Menus Local Signing"/ {print $2; exit}')
 if [[ -n "$ID" ]]; then
+  codesign --force --sign "$ID" --identifier local.allmenus "$APP/Contents/MacOS/AllMenusPanel"
   codesign --force --sign "$ID" "$APP"
 else
   echo "note: no 'All Menus Local Signing' certificate, signing ad-hoc"
+  codesign --force --sign - --identifier local.allmenus "$APP/Contents/MacOS/AllMenusPanel"
   codesign --force --sign - "$APP"
 fi
 echo "built $PWD/$APP"

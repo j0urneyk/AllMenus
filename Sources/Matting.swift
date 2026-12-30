@@ -33,6 +33,13 @@ enum Matting {
         }
     }
 
+    /// Whether two pictures look the same (a capture of an unchanged item differs a little: the wallpaper shines through).
+    static func same(_ a: CGImage, _ b: CGImage) -> Bool {
+        guard a.width == b.width, a.height == b.height else { return false }
+        let x = pixels(a).px, y = pixels(b).px
+        return !zip(x, y).contains { abs(Int($0) - Int($1)) > 24 }
+    }
+
     static func matte(_ img: CGImage, edge k: Int = 2) -> Result? {
         let (px, w, h) = pixels(img)
         guard w > 2 * k + 4, h > 4 else { return nil }

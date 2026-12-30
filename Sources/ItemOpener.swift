@@ -18,7 +18,7 @@ import ScreenCaptureKit
 enum ItemOpener {
     private static let queue = DispatchQueue(label: "allmenus.opener", qos: .userInteractive, attributes: .concurrent)
 
-    private static let testing = CommandLine.arguments.contains { $0 == "--selftest" || $0 == "--builtin-suite" }
+    private static let testing = CommandLine.arguments.contains { ["--selftest", "--builtin-suite", "--saved-click-test"].contains($0) }
     /// Step-by-step log for the test tools and `AM_CLICK_LOG=1`.
     private static let verbose = testing || ProcessInfo.processInfo.environment["AM_CLICK_LOG"] != nil
     private static func log(_ s: @autoclosure () -> String) { if verbose { print("   [open] " + s()); fflush(stdout) } }
@@ -36,21 +36,19 @@ enum ItemOpener {
     private static func key(_ i: MenuExtra) -> String { "\(i.bundleID ?? i.appName)#\(i.index)" }
     nonisolated(unsafe) private static var ways: [String: String] = testing ? [:] : (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String] ?? [:])
 
-    private static func way(_ item: MenuExtra) -> Way? { lock.withLock { ways[key(item)].flatMap(Way.init) } }
+    private static func way(_ item: MenuExtra) -> Way? { lock.withLock { ways[key(item)].flatMap(Way.init) } ?? (SessionMemory.isToggle(key(item)) ? .toggle : nil) }
     private static func learn(_ way: Way, _ item: MenuExtra) {
         lock.withLock {
             guard ways[key(item)] != way.rawValue else { return }
             ways[key(item)] = way.rawValue
             // Switching items are kept until quit only: a wrong guess shouldn't cost an item its fallback for good.
+            if way == .toggle { SessionMemory.addToggle(key(item)) }
             if !testing { UserDefaults.standard.set(ways.filter { $0.value != Way.toggle.rawValue }, forKey: defaultsKey) }
         }
     }
 
     /// The click the window server delivered to an item, per item and process.
-    nonisolated(unsafe) private static var addresses: [String: (pid: pid_t, click: CGEvent)] = [:]
-    private static func address(_ item: MenuExtra) -> CGEvent? {
-        lock.withLock { addresses[key(item)].flatMap { $0.pid == item.pid ? $0.click : nil } }
-    }
+    private static func address(_ item: MenuExtra) -> CGEvent? { SessionMemory.click(key(item), pid: item.pid) }
 
     // MARK: Opening
 
@@ -107,7 +105,7 @@ enum ItemOpener {
             send(click, to: item.pid)
             if w.changed(within: 0.6) { done("an addressed click"); return }
             log("\(item.displayName): the address is out of date")
-            lock.withLock { addresses[key(item)] = nil }
+            SessionMemory.setClick(key(item), pid: item.pid, nil)
         }
         guard !item.isSystem, let url = NSRunningApplication(processIdentifier: item.pid)?.bundleURL, url.pathExtension == "app" else { return }
         let c = NSWorkspace.OpenConfiguration()
@@ -215,7 +213,7 @@ enum ItemOpener {
             if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
             if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
             if let e = box.event, e.getIntegerValueField(contextField) != 0 {
-                lock.withLock { addresses[key(item)] = (item.pid, e) }
+                SessionMemory.setClick(key(item), pid: item.pid, e)
                 log("\(item.displayName): learned its address")
             }
             ref.release()

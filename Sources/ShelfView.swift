@@ -18,7 +18,10 @@ final class ShelfSelection: ObservableObject {
 
 /// State shared between the shelf window (AppKit) and its SwiftUI content.
 final class ShelfModel: ObservableObject {
-    @Published var items: [MenuExtra] = []
+    var items: [MenuExtra] = [] { willSet { if !renewing { objectWillChange.send() } } }
+    private var renewing = false
+    /// The same items read again: nothing shown changes, so nothing is drawn again.
+    func renewItems(_ i: [MenuExtra]) { renewing = true; items = i; renewing = false }
     /// What the search box shows (assembled Hangul syllables).
     @Published var query = ""
     /// What was actually typed, key by key (jamo for Korean). Search matches on this, so the
@@ -31,8 +34,8 @@ final class ShelfModel: ObservableObject {
         get { selection.id }
         set { if selection.id != newValue { selection.id = newValue } }
     }
-    @Published var open = false
-    @Published var iconsVersion = 0
+    /// Not published: the content looks the same either way (the window and the outline are what opens).
+    var open = false
     /// Icon images frozen when the shelf opens: a capture landing mid-session must not change tile
     /// sizes under the user (it applies from the next opening).
     var iconSnapshot: [String: IconImage] = [:]
@@ -42,7 +45,7 @@ final class ShelfModel: ObservableObject {
     /// Height covered by the notch / menu bar; content starts below it.
     @Published var topInset: CGFloat = 32
     @Published var glass = false
-    /// Tiles start hidden and are revealed one after another (only in the full animation mode).
+    /// False while pictures of the items play their entrance (see ShelfController.playEntrance).
     @Published var revealed = true
     /// The shelf has the keyboard (its window is key): the search box shows a blinking caret.
     @Published var searchFocused = false
@@ -326,14 +329,6 @@ struct ShelfContent: View {
     /// A copy made for a layout change shows the ends of its own scroll position.
     @Environment(\.edgeSource) private var edgeSource
 
-    /// Center-out cascade: tiles nearest the notch (horizontal middle, top row) appear first.
-    private func revealDelay(_ item: MenuExtra, index: Int) -> Double {
-        guard let f = model.itemFrames[item.id], model.contentSize.width > 0 else { return min(0.3, 0.02 * Double(index)) }
-        let dx = abs(f.midX - model.contentSize.width / 2) / 46
-        let row = Double(Int(max(f.minY - 60, 0) / 46))
-        return min(0.3, 0.035 + 0.022 * Double(dx) + 0.045 * row)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !model.glass { Color.clear.frame(width: 1, height: model.topInset + 2) }
@@ -403,7 +398,6 @@ struct ShelfContent: View {
                             ForEach(s.items) { item in
                                 ListRow(model: model,
                                         revealed: model.revealed,
-                                        revealDelay: min(0.3, 0.03 + 0.022 * Double(model.flat.firstIndex { $0.id == item.id } ?? 0)),
                                         item: item,
                                         icon: icon(item),
                                         pinned: settings.pinnedKeys.contains(item.cacheKey),
@@ -418,11 +412,10 @@ struct ShelfContent: View {
                                    value: model.query)
                     } else {
                     FlowLayout(spacing: 6, maxWidth: 520) {
-                        ForEach(Array(s.items.enumerated()), id: \.element.id) { index, item in
+                        ForEach(s.items) { item in
                             TileView(model: model,
                                      dimmed: model.isDimmed(item),
                                      revealed: model.revealed,
-                                     revealDelay: revealDelay(item, index: index),
                                      item: item,
                                      icon: icon(item),
                                      showLabel: settings.showLabels,
@@ -539,6 +532,8 @@ struct Tracked: ViewModifier {
     let id: String
     /// Items are recorded in the scrolled content's space, the rest in the shelf content's.
     var space = "shelfContent"
+    /// The part of the view's frame to record, when it isn't all of it.
+    var part: (CGRect) -> CGRect = { $0 }
     /// Off for the copy of the content that is only measured: its frames are not the shelf's.
     @Environment(\.recordsFrames) private var records
     /// Where the frames go instead of the shelf's model (the copy laid out ahead of a layout change).
@@ -547,7 +542,7 @@ struct Tracked: ViewModifier {
         if !records { content } else { tracked(content) }
     }
     private func tracked(_ content: Content) -> some View {
-        let put: (CGRect) -> Void = { f in if let sink { sink(id, f) } else { model.setFrame(id, f) } }
+        let put: (CGRect) -> Void = { whole in let f = part(whole); if let sink { sink(id, f) } else { model.setFrame(id, f) } }
         return content.background(GeometryReader { g in
             Color.clear
                 .onAppear { put(g.frame(in: .named(space))) }
@@ -680,13 +675,11 @@ struct SelectionHighlight: View {
 struct ListRow: View {
     let model: ShelfModel
     let revealed: Bool
-    let revealDelay: Double
     let item: MenuExtra
     let icon: IconImage?
     let pinned: Bool
     let forceMono: Bool
     let onPick: () -> Void
-    private var motion: Bool { Settings.shared.effectiveAnimation == .full }
 
     private var secondary: String {
         if item.shortName != item.appName { return item.appName }
@@ -707,7 +700,6 @@ struct ListRow: View {
         HStack(spacing: 12) {
             IconView(icon: leadingIcon, forceMono: forceMono, maxWidth: 28)
                 .frame(width: 34)
-                .modifier(Tracked(model: model, id: item.id, space: "shelfScroll"))
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.shortName).font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
                 if !secondary.isEmpty {
@@ -733,8 +725,10 @@ struct ListRow: View {
         // No hover tint of its own: the selection highlight follows the pointer (two highlights would chase each other).
         .contentShape(RoundedRectangle(cornerRadius: 10))
         .opacity(revealed ? 1 : 0)
-        .offset(y: revealed ? 0 : -8)
-        .animation(revealed && motion ? .spring(response: 0.38, dampingFraction: 0.78).delay(revealDelay) : nil, value: revealed)
+        // The icon column's frame.
+        .modifier(Tracked(model: model, id: item.id, space: "shelfScroll", part: { [h = IconView.fit(leadingIcon?.image.size, maxWidth: 28).1] f in
+            CGRect(x: f.minX + 10, y: f.midY - h / 2, width: 34, height: h)
+        }))
         .onTapGesture(perform: onPick)
         .help(item.displayName)
     }
@@ -772,7 +766,6 @@ struct TileView: View {
     let model: ShelfModel
     let dimmed: Bool
     let revealed: Bool
-    let revealDelay: Double
     let item: MenuExtra
     let icon: IconImage?
     let showLabel: Bool
@@ -808,11 +801,7 @@ struct TileView: View {
         .opacity(dimmed ? 0.22 : 1)
         .animation(motion ? .easeOut(duration: 0.16) : nil, value: dimmed)
         .allowsHitTesting(!dimmed)
-        // Staggered entrance: drift down out of the notch, fade and settle.
         .opacity(revealed ? 1 : 0)
-        .scaleEffect(revealed ? 1 : 0.86, anchor: .top)
-        .offset(y: revealed ? 0 : -10)
-        .animation(revealed && motion ? .spring(response: 0.42, dampingFraction: 0.72).delay(revealDelay) : nil, value: revealed)
         .animation(motion ? .spring(response: 0.22, dampingFraction: 0.65) : nil, value: hover)
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .modifier(Tracked(model: model, id: item.id, space: "shelfScroll"))
@@ -830,7 +819,8 @@ struct IconView: View {
     var maxWidth: CGFloat = 170
 
     /// Natural menu bar size (capped at 20pt tall), shrunk to fit `maxWidth`.
-    private func fit(_ s: CGSize) -> (CGFloat, CGFloat) {
+    static func fit(_ size: CGSize?, maxWidth: CGFloat) -> (CGFloat, CGFloat) {
+        guard let s = size else { return (16, 16) }
         var h = min(s.height, 20)
         var w = s.height > 0 ? s.width * h / s.height : h
         if w > maxWidth { h *= maxWidth / w; w = maxWidth }
@@ -839,7 +829,7 @@ struct IconView: View {
 
     var body: some View {
         if let icon {
-            let (w, h) = fit(icon.image.size)
+            let (w, h) = Self.fit(icon.image.size, maxWidth: maxWidth)
             Image(nsImage: icon.image)
                 .renderingMode(icon.mono || forceMono ? .template : .original)
                 .resizable()
