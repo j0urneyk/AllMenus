@@ -47,7 +47,7 @@ MacBook with an M5, 2026-12-29, shelf as a list:
 
 | | 0.3.0 | Two processes |
 |---|---|---|
-| Resident memory | 62 MB (after a week) | 4–5 MB, and 30–40 MB more for 15 s after a use |
+| Resident memory | 62 MB (after a week) | 4–5 MB, 6.5 MB after many openings, and 30–40 MB more for 15 s after a use |
 | Closed, in use for 3 minutes, both at the same time: CPU | 2,330 ms | 15 ms |
 | … wakeups | 8,688 | 1 |
 | … energy | 616 mJ | 4 mJ |

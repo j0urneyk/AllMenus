@@ -44,6 +44,7 @@ static void hangUp(void) {
     if (channel < 0) return;
     channel = -1;
     dispatch_source_cancel(reading);   // closes the socket
+    dispatch_release(reading); reading = NULL;
 }
 
 static void readPanel(void *ctx) {
@@ -159,6 +160,7 @@ static CGError (*SLSReleaseWindow)(int, uint32_t);
 static CGError (*SLSSetWindowLevel)(int, uint32_t, int);
 static CGError (*SLSSetWindowTags)(int, uint32_t, uint64_t *, int);
 static CGError (*SLSSetWindowOpacity)(int, uint32_t, bool);
+static CGContextRef (*SLWindowContextCreate)(int, uint32_t, CFDictionaryRef);
 static CGError (*SLSOrderWindow)(int, uint32_t, int, uint32_t);
 static CGError (*SLSAddTrackingRect)(int, uint32_t, CGRect);
 
@@ -166,7 +168,7 @@ static bool loadServer(void) {
     void *h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
 #define FIND(f) if (!(*(void **)&f = h ? dlsym(h, #f) : NULL)) return false
     FIND(SLSMainConnectionID); FIND(CGSNewRegionWithRect); FIND(SLSNewWindow); FIND(SLSReleaseWindow); FIND(SLSSetWindowLevel);
-    FIND(SLSSetWindowTags); FIND(SLSSetWindowOpacity); FIND(SLSOrderWindow); FIND(SLSAddTrackingRect);
+    FIND(SLSSetWindowTags); FIND(SLSSetWindowOpacity); FIND(SLWindowContextCreate); FIND(SLSOrderWindow); FIND(SLSAddTrackingRect);
     return true;
 }
 
@@ -192,16 +194,23 @@ static void placeWindows(void) {
             if (SLSNewWindow(c, 2, notches[i].origin.x, notches[i].origin.y, region, &windows[i])) windows[i] = 0;
             if (region) CFRelease(region);
             if (!windows[i]) { ok = false; break; }
-            // Not faded by Mission Control, on every space (full-screen ones too), never activates us.
-            uint64_t tags = 1 << 1 | 1 << 8 | 1 << 11 | 1 << 16;
+            // Not faded by Mission Control, no shadow, on every space (full-screen ones too), never activates us.
+            uint64_t tags = 1 << 1 | 1 << 3 | 1 << 8 | 1 << 11 | 1 << 16;
             SLSSetWindowTags(c, windows[i], &tags, 64);
             SLSSetWindowOpacity(c, windows[i], false);
+            // A new window is white, and that shows: beside the notch's round corners, in screenshots and on a shared screen.
+            CGContextRef g = SLWindowContextCreate(c, windows[i], NULL);
+            if (!g) { ok = false; break; }
+            CGContextClearRect(g, r);
+            CGContextFlush(g);
+            CGContextRelease(g);
             // Above the shelf (a pop-up menu's level): the pointer leaving the notch is seen while the shelf is open too.
             SLSSetWindowLevel(c, windows[i], CGWindowLevelForKey(kCGPopUpMenuWindowLevelKey) + 1);
             SLSOrderWindow(c, windows[i], 1, 0);
             if (SLSAddTrackingRect(c, windows[i], r)) { ok = false; break; }
         }
     }
+    if (!ok) for (int i = 0; i < 4; i++) if (windows[i]) { SLSReleaseWindow(SLSMainConnectionID(), windows[i]); windows[i] = 0; }
     if (!ok && !fallback && notchCount) {
         // A macOS without these functions: look where the pointer is ten times a second instead.
         fallback = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());

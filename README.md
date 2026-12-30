@@ -15,7 +15,7 @@ On a MacBook with a notch, menu bar items that don't fit simply disappear. All M
 - **Grid or list,** switched right in the shelf (the toggle next to ⚙︎, or ⌘1 / ⌘2): every item flies from its place in one layout to its place in the other. Original-color or monochrome icons, pinning, reordering and hiding items.
 - **Real icons:** with Screen Recording allowed, icons look exactly like they do in your menu bar.
 - **Smooth:** animations run at the display's refresh rate (up to 120 Hz), and can be simplified or turned off. macOS "Reduce motion" is respected.
-- **Light:** while the shelf is closed only a tiny program runs: about 5 MB of memory and practically no CPU. The shelf itself is started the moment it is needed.
+- **Light:** while the shelf is closed only a tiny program runs: 4–7 MB of memory and practically no CPU. The shelf itself is started the moment it is needed.
 - **Right-click an item** for a card with what you can do with it: open it, hide it from the menu bar (or show it again), pin it to the front, or quit its app.
 - **Hide apps from the menu bar:** All Menus flips the app's switch in System Settings → Menu Bar for you (its window shows for a moment) and the shelf stays open, showing the progress; the app stays in the shelf, where it still opens. Items not in the menu bar get their own section.
 - **Room for more:** chosen apps' menu bar icons can be set closer together, so more of them fit next to the notch.
