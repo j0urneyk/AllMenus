@@ -13,7 +13,17 @@ final class ShelfWindow: NSPanel {
     var onKeyChange: ((Bool) -> Void)?
     override func becomeKey() { super.becomeKey(); onKeyChange?(true) }
     override func resignKey() { super.resignKey(); onKeyChange?(false) }
-    override var canBecomeKey: Bool { true }
+    /// Off until there is a reason to take the keyboard: opened by the shortcut or a click, clicked, or the pointer is over
+    /// the shelf. (AppKit gives the keyboard to any window that can have it when it sees fit.)
+    var mayTakeKeyboard = false
+    override var canBecomeKey: Bool { mayTakeKeyboard }
+    /// While the app is launching it can't have the keyboard (see main.swift): it takes it when that is done.
+    var launching = PanelLink.active
+    func takeKeyboard() { mayTakeKeyboard = true; if !launching { makeKey() } }
+    override func sendEvent(_ e: NSEvent) {
+        if e.type == .leftMouseDown || e.type == .rightMouseDown { mayTakeKeyboard = true }
+        super.sendEvent(e)
+    }
     // Allowed to sit over the menu bar, so the panel can grow out of the notch.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     override func keyDown(with e: NSEvent) { if keyHandler?(e) != true { super.keyDown(with: e) } }
@@ -42,7 +52,19 @@ final class ShelfController: NSObject {
     private let glass = NSVisualEffectView()          // glass style: blurred body…
     private let glassMask = CAShapeLayer()            // …cut to the same outline
     private let glassRim = CAShapeLayer()
-    private let host = NSHostingView(rootView: AnyView(EmptyView()))
+    /// The content (SwiftUI). Made when first needed: a panel just started for an opening shows a picture first.
+    private var hostView: NSHostingView<AnyView>?
+    private var host: NSHostingView<AnyView> {
+        if let h = hostView { return h }
+        let h = NSHostingView(rootView: AnyView(EmptyView()))
+        h.sizingOptions = []
+        h.wantsLayer = true
+        clip.addSubview(h, positioned: .below, relativeTo: nil)
+        hostView = h
+        return h
+    }
+    /// The picture of the last shelf, over the content until that is there (see goLive).
+    private var cover: CALayer?
     /// Holds the content and is masked by the same outline as the body, so while the shelf morphs out
     /// of the notch the content shows only inside it (otherwise the fading-in content, already laid
     /// out at full size, shows over the desktop outside the still-small body).
@@ -73,6 +95,9 @@ final class ShelfController: NSObject {
     private let margin: CGFloat = 44
     // Experiment switches for the frame-rate investigation (environment variables, tests only).
     private let exp = ProcessInfo.processInfo.environment
+    /// Tests/film: the shelf is drawn where nobody sees it (all but one transparent point past the edge of the display), and
+    /// neither the pointer, clicks nor the keyboard have to do with it.
+    private var offstage: Bool { exp["AM_OFFSTAGE"] != nil }
     private var expNoShadow: Bool { exp["AM_NOSHADOW"] != nil }
     private var expNoContent: Bool { exp["AM_NOCONTENT"] != nil }
     private var expKeepOrdered: Bool { exp["AM_KEEPORDERED"] != nil }
@@ -119,12 +144,9 @@ final class ShelfController: NSObject {
         glassRim.lineWidth = 1
         root.layer?.addSublayer(glassRim)
 
-        host.sizingOptions = []
-        host.wantsLayer = true
         clip.wantsLayer = true
         contentMask.fillColor = NSColor.black.cgColor
         clip.layer?.mask = contentMask
-        clip.addSubview(host)
         root.addSubview(clip)
 
         model.onPick = { [weak self] in self?.pick($0) }
@@ -148,7 +170,7 @@ final class ShelfController: NSObject {
         model.onFocusSearch = { [weak self] in
             guard let self else { return }
             self.openedByHover = false
-            self.window.makeKey()
+            self.window.takeKeyboard()
         }
         model.onAction = { [weak self] item, action in
             guard let self else { return }
@@ -219,6 +241,12 @@ final class ShelfController: NSObject {
         }
     }
 
+    /// The app has finished launching, and can have the keyboard.
+    func launched() {
+        window.launching = false
+        if model.open, window.mayTakeKeyboard { window.takeKeyboard() }
+    }
+
     var isOpen: Bool { model.open }
     var isBusy: Bool { model.open || closing || staged }
     var windowNumber: Int { window.windowNumber }
@@ -226,7 +254,7 @@ final class ShelfController: NSObject {
     /// Opens the shelf, or closes one that is open. One that just opened by resting on the notch is meant by the click: it stays.
     func notchClicked() {
         guard model.open else { return show(byHover: false) }
-        if Date().timeIntervalSince(openedAt) > 0.5 { close(animated: true) } else { openedByHover = false; window.makeKey() }
+        if Date().timeIntervalSince(openedAt) > 0.5 { close(animated: true) } else { openedByHover = false; window.takeKeyboard() }
     }
 
     func toggle() { model.open ? close(animated: true) : show(byHover: false) }
@@ -363,7 +391,6 @@ final class ShelfController: NSObject {
         let current = Settings.shared.layout
         let other: ShelfLayout = current == .grid ? .list : .grid
         guard model.open, !closing else { return }
-        endEntrance()
         if let p = prepared, preparedValid(p, for: other) {
             if p.new != nil { then?() } else if let then { prepWaiters.append(then) }
             return
@@ -451,6 +478,7 @@ final class ShelfController: NSObject {
     /// The window is on screen already, laid out, closed to the size of the notch and fully transparent.
     private var staged = false
     private var stagedAt: CFTimeInterval = 0
+    private var stagedSettings = 0
 
     /// An opening may follow (the pointer is on the notch, the shortcut's modifiers are down): reads the menu bar, lays the
     /// shelf out and puts its window up, invisible. Opening then only has to start the animation.
@@ -473,18 +501,22 @@ final class ShelfController: NSObject {
 
     private func stage() {
         guard !model.open, !closing else { return }
-        prepareShow(on: targetScreen())
-        // (With an opening waiting already, that comes first: see show.)
-        if !PanelLink.shared.pending { getEntranceReady() }
+        let scr = targetScreen()
+        if !coverUp(on: scr) { prepareShow(on: scr) }
+        stagedSettings = settingsGeneration
         window.alphaValue = 0
         window.ignoresMouseEvents = true
+        window.mayTakeKeyboard = false
         window.orderFrontRegardless()
         CATransaction.flush()
         staged = true
         stagedAt = CACurrentMediaTime()
+        startMark("staged")
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             if let self, CACurrentMediaTime() - self.stagedAt > 4.9 { self.standDown() }
         }
+        // No opening right away (a long hover delay): time to make the real thing.
+        if cover != nil, exp["AM_KEEP_COVER"] == nil { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in if self?.model.open == false { self?.goLiveOnceRead() } } }
     }
 
     /// No opening followed.
@@ -492,10 +524,12 @@ final class ShelfController: NSObject {
         guard staged, !model.open else { return }
         staged = false
         window.orderOut(nil)
+        dropCover()
     }
 
     private func targetScreen() -> NSScreen {
         let mouse = NSEvent.mouseLocation
+        if offstage { return NSScreen.screens.first { $0.safeAreaInsets.top > 0 }! }
         return forcedScreen ?? NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
     }
 
@@ -504,93 +538,221 @@ final class ShelfController: NSObject {
             (IconCache.shared.cached(i) ?? IconCache.fallback(i)).map { (i.id, $0) } }, uniquingKeysWith: { a, _ in a })
     }
 
-    /// Lays the closed shelf out for the menu bar as it is now. Next to nothing to do when it already is.
-    private func prepareShow(on scr: NSScreen) {
-        var marks: [(String, CFTimeInterval)] = [("start", CACurrentMediaTime())]
+    /// Where the shelf grows from on this screen. Returns what of that the layout depends on.
+    private func takePlace(on scr: NSScreen) -> Look {
         screen = scr
         let st = Settings.shared
         let notch = NotchTrigger.notchRect(on: scr)
         let barH = max(scr.frame.maxY - scr.visibleFrame.maxY, scr.safeAreaInsets.top, NSStatusBar.system.thickness)
-        let useNotch = st.placement == .notch && notch != nil
-        let items = DemoContent.enabled ? DemoContent.items() : ItemsCache.shared.items(for: MenuExtras.cgBounds(scr))
+        byNotch = st.placement == .notch && notch != nil
+        anchorX = byNotch ? notch!.midX : NSEvent.mouseLocation.x
+        let glassy = st.panelStyle == .glass, closed = byNotch ? notch!.size : .zero, inset = notch?.height ?? barH
+        if model.glass != glassy { model.glass = glassy }
+        if model.topInset != inset { model.topInset = inset }
+        if model.closedSize != closed { model.closedSize = closed }
+        // Geometry: a neck as wide as the notch (none in glass style or without a notch).
+        neckW = (!glassy && byNotch) ? notch!.width : 0
+        neckH = glassy ? barH + 6 : inset
+        bodyTop = neckH
+        fill.isHidden = glassy
+        glass.isHidden = !glassy
+        glassRim.isHidden = !glassy
+        if expNoShadow { fill.shadowOpacity = 0 }
+        return Look(screen: scr.frame, notch: notch, bar: barH, neck: byNotch, settings: settingsGeneration)
+    }
+    private var byNotch = true
+
+    private func takeSize(_ cs: CGSize) {
+        bodyW = cs.width
+        bodyBottom = model.glass ? neckH + cs.height : cs.height
+        closedBodyW = neckW > 0 ? neckW : min(cs.width, 140)
+    }
+
+    /// Lays the content out for the menu bar as it is now. Next to nothing to do when it already is.
+    private func layOut(_ place: Look, _ marks: inout [(String, CFTimeInterval)]) -> CGSize {
+        let items = DemoContent.enabled ? DemoContent.items() : ItemsCache.shared.items(for: screen.map(MenuExtras.cgBounds))
         marks.append(("items", CACurrentMediaTime()))
         let pictures = currentPictures(items)
-        let look = Look(screen: scr.frame, notch: notch, bar: barH, neck: useNotch, settings: settingsGeneration, items: items.map { i in
+        var look = place
+        look.items = items.map { i in
             Look.Item(id: i.id, key: i.cacheKey, label: i.shortName, name: i.displayName, hidden: i.hiddenHere, off: i.notInBar,
                       mono: pictures[i.id]?.mono ?? false, picture: pictures[i.id]?.image.size ?? .zero)
-        })
+        }
         marks.append(("pictures", CACurrentMediaTime()))
-
         if !model.keys.isEmpty { model.keys = [] }
         model.selectedID = nil
         prepared = nil
-        let full = st.effectiveAnimation == .full
-        var noAnim = Transaction(); noAnim.disablesAnimations = true
         if look == ready {
             // Same layout: only what isn't seen (positions in the menu bar) and the pictures may be newer.
             model.renewItems(items)
             if pictures.contains(where: { model.iconSnapshot[$0.key]?.image !== $0.value.image }) {
                 model.iconSnapshot = pictures
-                entrancePicture = nil
                 model.objectWillChange.send()
             }
             scroll(to: 0, animated: false)
-        } else {
-            anchorX = useNotch ? notch!.midX : NSEvent.mouseLocation.x
-            model.glass = st.panelStyle == .glass
-            model.topInset = notch?.height ?? barH
-            model.closedSize = useNotch ? notch!.size : .zero
-            model.items = items
-            model.iconSnapshot = pictures
-            // Geometry: a neck as wide as the notch (none in glass style or without a notch).
-            neckW = (!model.glass && useNotch) ? notch!.width : 0
-            neckH = model.glass ? barH + 6 : model.topInset
-            bodyTop = neckH
-            entrancePicture = nil
-            withTransaction(noAnim) { model.revealed = true }
-            model.lockedSize = nil
-            // Measured in the very view that is shown, laid out once instead of twice. A new identity each time: it starts
-            // from nothing, with a new scroll view, at the top.
-            measureGeneration += 1
-            host.rootView = AnyView(content().id(measureGeneration))
-            scroller = nil
-            model.scrollOffset = 0
-            host.sizingOptions = [.intrinsicContentSize]   // (without it the view gives no size)
-            host.layoutSubtreeIfNeeded()
-            let cs = fit(host.fittingSize)
-            host.sizingOptions = []
-            marks.append(("measure", CACurrentMediaTime()))
-            model.contentSize = cs
-            model.lockedSize = cs
-            bodyW = cs.width
-            bodyBottom = model.glass ? neckH + cs.height : cs.height
-            closedBodyW = neckW > 0 ? neckW : min(cs.width, 140)
+            return model.contentSize
         }
-        place(on: scr)
-        if ready != look { marks.append(("rootView", CACurrentMediaTime())) }
-
-        fill.isHidden = model.glass
-        glass.isHidden = !model.glass
-        glassRim.isHidden = !model.glass
-        if expNoShadow { fill.shadowOpacity = 0 }
+        model.items = items
+        model.iconSnapshot = pictures
+        model.lockedSize = nil
+        // Measured in the very view that is shown, laid out once instead of twice. A new identity each time: it starts
+        // from nothing, with a new scroll view, at the top.
+        measureGeneration += 1
+        host.rootView = AnyView(content().id(measureGeneration))
+        scroller = nil
+        model.scrollOffset = 0
+        host.sizingOptions = [.intrinsicContentSize]   // (without it the view gives no size)
+        host.layoutSubtreeIfNeeded()
+        let cs = fit(host.fittingSize)
+        host.sizingOptions = []
         host.isHidden = expNoContent
-        setShape(full ? closedPath() : openPath())
-        if full { host.layer?.opacity = 0 }
+        model.contentSize = cs
+        model.lockedSize = cs
         ready = look
+        marks.append(("measure", CACurrentMediaTime()))
+        return cs
+    }
+
+    /// The closed shelf, laid out and in place.
+    private func prepareShow(on scr: NSScreen) {
+        var marks: [(String, CFTimeInterval)] = [("start", CACurrentMediaTime())]
+        dropCover()
+        takeSize(layOut(takePlace(on: scr), &marks))
+        place(on: scr)
+        setShape(Settings.shared.effectiveAnimation == .full ? closedPath() : openPath())
+        marks.append(("place", CACurrentMediaTime()))
         log("ready \(Int(bodyW))x\(Int(bodyBottom))", marks)
     }
 
+    // MARK: The last look, while the real one is being made
+
+    private func lookKey(_ p: Look) -> String {
+        let st = Settings.shared
+        return ["\(p.screen) \(p.notch ?? .zero) \(p.bar) \(p.neck) \(screen?.backingScaleFactor ?? 2)", "\(st.panelStyle) \(st.layout) \(st.iconStyle) \(st.showLabels) \(st.groupHidden)",
+                (Localization.bundle.bundlePath as NSString).lastPathComponent, st.panelStyle == .glass ? NSApp.effectiveAppearance.name.rawValue : "",
+                st.hiddenKeys.joined(separator: ","), st.pinnedKeys.joined(separator: ","), st.order.joined(separator: ","),
+                DemoContent.enabled ? "demo \(DemoContent.count)" : "", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""].joined(separator: "|")
+    }
+    private func lookDigest() -> String {
+        LastLook.digest((ready?.items ?? []).map { "\($0.label)|\($0.name)|\($0.key)|\($0.hidden)|\($0.off)|\($0.mono)|\($0.picture)" },
+                        model.items.compactMap { model.iconSnapshot[$0.id]?.image })
+    }
+
+    /// In a process that has shown nothing yet: puts the last look in place instead of laying the shelf out.
+    private func coverUp(on scr: NSScreen) -> Bool {
+        guard hostView == nil, let last = LastLook.load() else { return cover != nil }
+        let p = takePlace(on: scr)
+        guard last.key == lookKey(p) else { return false }
+        takeSize(last.size)
+        model.contentSize = last.size
+        place(on: scr)
+        dropCover()
+        let c = CALayer()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        c.contents = last.image
+        c.contentsGravity = .resize
+        c.frame = contentFrame(last.size)
+        clip.layer?.addSublayer(c)
+        cover = c
+        coverDigest = last.digest
+        setShape(Settings.shared.effectiveAnimation == .full ? closedPath() : openPath())
+        CATransaction.commit()
+        return true
+    }
+    private var coverDigest = ""
+
+    private func dropCover() {
+        guard let c = cover else { return }
+        cover = nil
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        c.removeFromSuperlayer()
+        hostView?.layer?.opacity = 1
+        CATransaction.commit()
+    }
+
+    /// Goes live as soon as the menu bar has been read; until then the main thread stays free.
+    private func goLiveOnceRead() {
+        guard !DemoContent.enabled else { return goLive() }
+        ItemsCache.shared.prefetch(for: screen.map(MenuExtras.cgBounds), maxAge: 6) { [weak self] in self?.goLive() }
+    }
+
+    /// Lays the real shelf out under the picture (which goes on opening meanwhile: the window server moves it) and lets it
+    /// take over. If the menu bar has changed since, the shelf glides to its new size and the picture fades.
+    private func goLive(at once: Bool = false) {
+        guard let c = cover, let scr = screen, !closing else { return }
+        if ready == nil || hostView == nil {
+            var marks: [(String, CFTimeInterval)] = [("start", CACurrentMediaTime())]
+            let was = CGSize(width: bodyW, height: model.contentSize.height)
+            let cs = layOut(takePlace(on: scr), &marks)
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            host.layer?.opacity = 0
+            if cs == was { host.frame = contentFrame(cs) }
+            else if model.open { let dx = reshape(to: cs); c.frame.origin.x += dx }
+            else { takeSize(cs); place(on: scr); setShape(closedPath()); c.frame = contentFrame(was) }
+            CATransaction.commit()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            attachScroller()
+            log("live", marks)
+        }
+        let same = lookDigest() == coverDigest
+        let swap = { [weak self] in
+            guard let self, self.cover === c, !self.closing else { return }
+            self.cover = nil
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            self.host.layer?.opacity = 1
+            if same || once { c.removeFromSuperlayer() }
+            else {
+                // Only the picture fades, over the real thing: what is the same in both (nearly all of it, when a clock has
+                // moved on) doesn't get fainter on the way.
+                CATransaction.setCompletionBlock { c.removeFromSuperlayer() }
+                let a = CABasicAnimation(keyPath: "opacity")
+                a.fromValue = 1; a.toValue = 0; a.duration = 0.1
+                c.opacity = 0; c.add(a, forKey: "swap")
+            }
+            CATransaction.commit()
+            startMark(same ? "live, the same" : "live, changed")
+        }
+        // Drawn first: a view's layers get their contents in the next turns of the run loop.
+        if once { swap() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: swap) }
+    }
+
+    /// Keeps a picture of the shelf as it is now for the next start, if it isn't the one that is kept already.
+    private func remember() {
+        guard PanelLink.active, !model.open, !closing, let scr = targetScreenForMemory, cover == nil else { return }
+        if !staged { prepareShow(on: scr) }
+        guard let p = ready else { return }
+        let key = lookKey(p), digest = lookDigest(), size = model.contentSize
+        if let last = LastLook.load(), last.key == key, last.digest == digest { return }
+        prepGeneration += 1
+        let generation = prepGeneration
+        copies.old.load(content(layout: Settings.shared.layout, size: size).id(generation), size: size, appearance: window.effectiveAppearance)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, generation == self.prepGeneration, let pic = self.copies.old.picture(offset: 0) else { return }
+            LastLook.save(LastLook.Shelf(image: pic.image, size: size, key: key, digest: digest))
+            startMark("remembered")
+        }
+    }
+    /// The display with the notch: where openings start.
+    private var targetScreenForMemory: NSScreen? { NSScreen.screens.first { $0.safeAreaInsets.top > 0 } }
+
+    /// Once at the start of All Menus: nothing has been shown yet, but the first opening should be as quick as any.
+    func rememberSoon() { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.remember() } }
+
+    private func contentFrame(_ s: CGSize) -> CGRect { CGRect(x: cx - s.width / 2, y: model.glass ? neckH : 0, width: s.width, height: s.height) }
+
     /// The window's place for the current geometry.
     private func place(on scr: NSScreen) {
-        if !(ready?.neck ?? true) { anchorX = NSEvent.mouseLocation.x }
+        if !byNotch { anchorX = NSEvent.mouseLocation.x }
         let w = max(bodyW, neckW) + 2 * margin, h = bodyBottom + margin
         var x = anchorX - w / 2
         x = min(max(x, scr.frame.minX - margin + 6), scr.frame.maxX - w + margin - 6)
+        if offstage { x = NSScreen.screens.first { $0.safeAreaInsets.top > 0 }!.frame.maxX - 1 }
         window.setFrame(NSRect(x: x, y: scr.frame.maxY - h, width: w, height: h), display: false)
         root.frame = NSRect(origin: .zero, size: NSSize(width: w, height: h))
         glass.frame = root.bounds
         clip.frame = root.bounds; contentMask.frame = clip.bounds
-        host.frame = NSRect(x: cx - bodyW / 2, y: model.glass ? neckH : 0, width: bodyW, height: model.contentSize.height)
+        hostView?.frame = contentFrame(model.contentSize)
     }
 
     /// Pictures captured while the shelf is open replace the ones it opened with, except where the size differs: that
@@ -606,7 +768,7 @@ final class ShelfController: NSObject {
                   abs(old.image.size.width - new.image.size.width) < 0.6, abs(old.image.size.height - new.image.size.height) < 0.6 else { continue }
             model.iconSnapshot[id] = new; changed = true
         }
-        if changed { endEntrance(); entrancePicture = nil; prepared = nil; model.objectWillChange.send() }
+        if changed { prepared = nil; model.objectWillChange.send() }
     }
 
     private func log(_ what: String, _ marks: [(String, CFTimeInterval)]) {
@@ -622,13 +784,14 @@ final class ShelfController: NSObject {
         var marks: [(String, CFTimeInterval)] = [("start", t0)]
         let scr = targetScreen()
         // Reopened while still closing: the window is up, but not at rest.
-        let wasStaged = staged && !closing && screen === scr && ready?.settings == settingsGeneration && t0 - stagedAt < 5
+        let wasStaged = staged && !closing && screen === scr && stagedSettings == settingsGeneration && t0 - stagedAt < 5
         closing = false
-        if wasStaged { if ready?.neck == false { place(on: scr); setShape(Settings.shared.effectiveAnimation == .full ? closedPath() : openPath()); if Settings.shared.effectiveAnimation == .full { host.layer?.opacity = 0 } } }
+        if wasStaged { if !byNotch { place(on: scr); setShape(Settings.shared.effectiveAnimation == .full ? closedPath() : openPath()) } }
         else { prepareShow(on: scr) }
         staged = false
         marks.append(("prepare", CACurrentMediaTime()))
         openedByHover = byHover
+        window.mayTakeKeyboard = false
         keyRefused = false
         keyAskedAt = nil
         model.open = true
@@ -636,13 +799,11 @@ final class ShelfController: NSObject {
 
         let start = { [weak self] in
             guard let self, self.model.open, !self.closing else { return }
-            self.morph(from: self.closedPath(), to: self.openPath(), opening: true)
-            let items = CACurrentMediaTime() + 0.12
-            CATransaction.flush()   // on its way: up to that moment there is time to picture the items, if that is still to do
-            self.playEntrance(at: items)
+            self.unfold()
         }
         let mode = Settings.shared.effectiveAnimation
-        window.ignoresMouseEvents = false
+        window.ignoresMouseEvents = offstage
+        if offstage { keepOpenForTest(); forcedScreen = scr }
         window.alphaValue = 1
         if !wasStaged { window.orderFrontRegardless() }
         switch mode {
@@ -661,123 +822,16 @@ final class ShelfController: NSObject {
         // Opened on purpose (hotkey, click) → take the keyboard for search and arrows right away.
         // Opened by the pointer brushing the notch → don't steal typing; take the keyboard only
         // once the pointer is actually over the shelf (see checkMouseExit).
-        if !byHover { window.makeKey() }
+        if !byHover { window.takeKeyboard() }
         marks.append(("key", CACurrentMediaTime()))
         installMonitors()
         marks.append(("monitors", CACurrentMediaTime()))
         log(wasStaged ? "show (staged)" : "show", marks)
         DispatchQueue.main.async { [weak self] in
-            self?.attachScroller()
+            if self?.cover != nil { self?.goLiveOnceRead() } else { self?.attachScroller() }
             Settings.shared.tap(.levelChange)
             NotificationCenter.default.post(name: .shelfDidOpen, object: nil)
         }
-    }
-
-    // MARK: The items' entrance
-
-    /// The items come in one after another, drifting down out of the notch: pictures of them, moved by the window server
-    /// at the display's full rate. (Animated by SwiftUI, all items were laid out again for every frame: most of the CPU
-    /// time of an opening.) The real items, invisible meanwhile, take over at the end, or as soon as anything is done
-    /// with them. The selection highlight behind them is the real one all along.
-    private var entrancePicture: Picture?
-    private var entrance: CALayer?
-    private var entranceToken = 0
-
-    /// Takes the picture and hides the real items. Before that they have to be laid out, at rest.
-    private func getEntranceReady() {
-        guard Settings.shared.effectiveAnimation == .full else { return }
-        var noAnim = Transaction(); noAnim.disablesAnimations = true
-        if entrancePicture == nil {
-            if !model.revealed { withTransaction(noAnim) { model.revealed = true } }
-            host.layoutSubtreeIfNeeded()
-            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
-            host.cacheDisplay(in: host.bounds, to: rep)
-            guard let img = rep.cgImage else { return }
-            entrancePicture = Picture(image: img, frames: model.itemFrames)
-        }
-        if model.revealed { withTransaction(noAnim) { model.revealed = false } }
-    }
-
-    private func playEntrance(at start: CFTimeInterval) {
-        getEntranceReady()
-        guard let pic = entrancePicture, let v = pic.frames["#viewport"], host.bounds.width > 0 else { return reveal() }
-        let list = Settings.shared.layout == .list, size = host.bounds.size
-        let cover = CALayer(), area = CALayer()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        cover.frame = host.frame
-        // Cut to the scrolling area, and faded at its lower end like it.
-        area.frame = v
-        area.masksToBounds = true
-        if maxScrollOffset > 0.5 || model.selection.moreBelow {
-            let g = CAGradientLayer()
-            g.frame = area.bounds
-            g.startPoint = CGPoint(x: 0.5, y: 0); g.endPoint = CGPoint(x: 0.5, y: 1)
-            g.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
-            g.locations = [0, NSNumber(value: Double(1 - ScrollEdges.band / max(v.height, 1))), 1]
-            area.mask = g
-        }
-        cover.addSublayer(area)
-        // The same springs SwiftUI calls (response, damping fraction).
-        let (response, damping) = list ? (0.38, 0.78) : (0.42, 0.72)
-        func spring(_ key: String, from: CGFloat, to: CGFloat, delay: Double) -> CASpringAnimation {
-            let a = CASpringAnimation(keyPath: key)
-            let w = 2 * Double.pi / response
-            a.stiffness = w * w; a.damping = 2 * damping * w
-            a.duration = a.settlingDuration
-            a.fromValue = from; a.toValue = to
-            a.beginTime = start + delay; a.fillMode = .backwards
-            return a
-        }
-        var last = 0.0
-        for (n, item) in model.flat.enumerated() {
-            guard let raw = pic.frames[item.id] else { continue }
-            let f = SelectionHighlight.area(raw, list: list)
-            guard f.maxY > v.minY, f.minY < v.maxY else { continue }
-            // List: from the top. Grid: tiles nearest the notch (the middle of the top row) first.
-            let delay = list ? min(0.3, 0.03 + 0.022 * Double(n))
-                : min(0.3, 0.035 + 0.022 * Double(abs(f.midX - size.width / 2) / 46) + 0.045 * Double(Int(max(f.minY - 60, 0) / 46)))
-            last = max(last, delay)
-            let l = CALayer()
-            l.contents = pic.contents
-            l.contentsRect = CGRect(x: f.minX / size.width, y: f.minY / size.height, width: f.width / size.width, height: f.height / size.height)
-            l.anchorPoint = CGPoint(x: 0.5, y: 0)
-            l.bounds = CGRect(origin: .zero, size: f.size)
-            l.position = CGPoint(x: f.midX - v.minX, y: f.minY - v.minY)
-            l.add(spring("opacity", from: 0, to: 1, delay: delay), forKey: "in")
-            l.add(spring("transform.translation.y", from: list ? -8 : -10, to: 0, delay: delay), forKey: "drift")
-            if !list { l.add(spring("transform.scale", from: 0.86, to: 1, delay: delay), forKey: "scale") }
-            area.addSublayer(l)
-        }
-        if let f = host.layer?.animation(forKey: "fade") { cover.add(f, forKey: "fade") }
-        clip.layer?.addSublayer(cover)
-        CATransaction.commit()
-        entrance = cover
-        entranceToken += 1
-        let token = entranceToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, start - CACurrentMediaTime()) + last + 0.5) { [weak self] in
-            if let self, self.entranceToken == token { self.endEntrance() }
-        }
-    }
-
-    private func reveal() {
-        guard !model.revealed else { return }
-        var noAnim = Transaction(); noAnim.disablesAnimations = true
-        withTransaction(noAnim) { model.revealed = true }
-    }
-
-    /// The real items take over from the pictures (which lie exactly over them by now, or are cut short).
-    private func endEntrance() {
-        guard let cover = entrance else { return }
-        entrance = nil
-        entranceToken += 1
-        reveal()
-        host.layoutSubtreeIfNeeded()
-        CATransaction.flush()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        cover.removeFromSuperlayer()
-        CATransaction.commit()
     }
 
     private func openPath() -> CGPath {
@@ -788,12 +842,16 @@ final class ShelfController: NSObject {
         ShelfPath.make(cx: cx, neckWidth: neckW, neckHeight: neckH, bodyWidth: closedBodyW, bodyBottom: bodyTop)
     }
 
-    /// The in-between pose of the two-stage morph: the notch first drops down (still narrow),
-    /// then widens into the shelf — the way the Dynamic Island grows.
-    private func dropPath() -> CGPath {
-        let drop = min(58, (bodyBottom - bodyTop) * 0.4)
+    /// The notch dropped a little, still narrow: a pose the outline passes through, the way the Dynamic Island grows.
+    private func dropPath(_ most: CGFloat = 58) -> CGPath {
+        let drop = min(most, (bodyBottom - bodyTop) * 0.4)
         return ShelfPath.make(cx: cx, neckWidth: neckW, neckHeight: neckH,
                               bodyWidth: max(neckW, closedBodyW) + 26, bodyBottom: bodyTop + drop)
+    }
+
+    /// The open outline, `by` points too big on every side: where the opening overshoots to.
+    private func overPath(_ by: CGFloat) -> CGPath {
+        ShelfPath.make(cx: cx, neckWidth: neckW, neckHeight: neckH, bodyWidth: bodyW + 2 * by, bodyBottom: bodyBottom + by)
     }
 
     private var shapeLayers: [CAShapeLayer] { (model.glass ? [glassMask, glassRim] : [fill]) + [contentMask] }
@@ -807,10 +865,12 @@ final class ShelfController: NSObject {
             l.path = path
             if l === fill { l.shadowPath = path }
         }
-        host.layer?.removeAllAnimations()
-        host.layer?.opacity = 1
+        for l in contentLayers { l.removeAllAnimations() }
+        contentLayers.first?.opacity = 1
         CATransaction.commit()
     }
+    /// What shows the content: the picture of the last shelf while there is one (then the real content is still hidden).
+    private var contentLayers: [CALayer] { [cover, hostView?.layer].compactMap { $0 } }
 
     /// Simple mode: a short cross-fade of the whole shelf, no shape change.
     private func fadeWindow(in: Bool, completion: (() -> Void)? = nil) {
@@ -822,55 +882,62 @@ final class ShelfController: NSObject {
         }, completionHandler: completion)
     }
 
-    /// Animates the outline (and its shadow) between two paths, plus the content fade.
-    private func morph(from: CGPath, to: CGPath, opening: Bool, completion: (() -> Void)? = nil) {
+    /// The opening: the notch drops a little, still narrow, and opens up into the shelf, a touch too far and back. The list
+    /// is there from the first frame on and the outline has uncovered all of it after about 90 ms; what goes on after that is
+    /// the shape settling around a list that can already be read. (Before, the items came in one by one, and a list of 16
+    /// took 0.6 s to be readable; measured with Tests/film.)
+    private func unfold() {
+        func curve(_ a: Float, _ b: Float, _ c: Float, _ d: Float) -> CAMediaTimingFunction { CAMediaTimingFunction(controlPoints: a, b, c, d) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        CATransaction.setCompletionBlock(completion)
+        let open = openPath()
         for l in shapeLayers {
             l.removeAllAnimations()
-            let current = (opening && !closing ? nil : l.presentation()?.path) ?? from
-            l.path = to
-            if l === fill { l.shadowPath = to }
-            let keys = l === fill ? ["path", "shadowPath"] : ["path"]
-            for k in keys {
-                // Two stages: drop (narrow) → widen with a soft overshoot; closing runs it backwards, quicker.
+            l.path = open
+            if l === fill { l.shadowPath = open }
+            for k in (l === fill ? ["path", "shadowPath"] : ["path"]) {
                 let a = CAKeyframeAnimation(keyPath: k)
-                let mid = dropPath()
-                if opening && exp["AM_SIMPLEMORPH"] != nil {
-                    a.values = [current, to]
-                    a.keyTimes = [0, 1]
-                    a.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1.0)]
-                    a.duration = 0.45
-                } else if opening {
-                    a.values = [current, mid, to]
-                    a.keyTimes = [0, 0.32, 1]
-                    a.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.3, 0.0, 0.4, 1.0),
-                                         CAMediaTimingFunction(controlPoints: 0.2, 1.18, 0.35, 1.0)]
-                    a.duration = 0.52
-                } else {
-                    a.values = [current, mid, to]
-                    a.keyTimes = [0, 0.55, 1]
-                    a.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.6, 1.0),
-                                         CAMediaTimingFunction(controlPoints: 0.5, 0.0, 0.8, 0.3)]
-                    a.duration = 0.3
-                }
+                a.values = [closedPath(), dropPath(34), overPath(6), open]
+                a.keyTimes = [0, 0.1, 0.36, 1]
+                a.timingFunctions = [curve(0.2, 0.3, 0.6, 1), curve(0.15, 0.7, 0.4, 1), curve(0.35, 0, 0.35, 1)]
+                a.duration = 0.28
                 l.add(a, forKey: k)
             }
         }
-        if let layer = host.layer {
-            layer.removeAnimation(forKey: "fade")
+        for l in contentLayers { l.removeAllAnimations() }
+        contentLayers.first?.opacity = 1
+        CATransaction.commit()
+    }
+
+    /// The closing: the outline goes back into the notch, the content fades first.
+    private func fold(completion: @escaping () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock(completion)
+        let to = closedPath()
+        for l in shapeLayers {
+            let current = l.presentation()?.path ?? openPath()
+            l.removeAllAnimations()
+            l.path = to
+            if l === fill { l.shadowPath = to }
+            for k in (l === fill ? ["path", "shadowPath"] : ["path"]) {
+                let a = CAKeyframeAnimation(keyPath: k)
+                a.values = [current, dropPath(), to]
+                a.keyTimes = [0, 0.55, 1]
+                a.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.6, 1.0),
+                                     CAMediaTimingFunction(controlPoints: 0.5, 0.0, 0.8, 0.3)]
+                a.duration = 0.3
+                l.add(a, forKey: k)
+            }
+        }
+        for layer in contentLayers {
             let fade = CABasicAnimation(keyPath: "opacity")
-            // Opening always fades in from nothing; closing starts from whatever is on screen now.
-            fade.fromValue = opening ? Float(0) : (layer.presentation()?.opacity ?? 1)
-            fade.toValue = opening ? 1 : 0
-            fade.duration = opening ? 0.24 : 0.1
-            fade.beginTime = opening ? CACurrentMediaTime() + 0.12 : 0
-            fade.fillMode = .backwards
-            fade.timingFunction = CAMediaTimingFunction(name: opening ? .easeOut : .easeIn)
-            layer.opacity = opening ? 1 : 0
+            fade.fromValue = layer.presentation()?.opacity ?? 1
+            fade.toValue = 0
+            fade.duration = 0.1
+            fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            layer.opacity = 0
             layer.add(fade, forKey: "fade")
-            if !opening, let cover = entrance { cover.opacity = 0; cover.add(fade, forKey: "fade") }
         }
         CATransaction.commit()
     }
@@ -888,10 +955,11 @@ final class ShelfController: NSObject {
             let items = model.items
             if !DemoContent.enabled { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { IconCache.shared.refresh(items, maxAge: 5) { _ in } } }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.remember() }
         let mode = Settings.shared.effectiveAnimation
         if animated && mode == .full {
             closing = true
-            morph(from: openPath(), to: closedPath(), opening: false) { [weak self] in
+            fold { [weak self] in
                 guard let self, self.closing else { return }
                 self.closing = false
                 self.hideWindow()
@@ -907,7 +975,7 @@ final class ShelfController: NSObject {
         } else {
             closing = false
             for l in [fill, glassMask, glassRim] { l.removeAllAnimations() }
-            host.layer?.removeAllAnimations()
+            hostView?.layer?.removeAllAnimations()
             hideWindow()
         }
     }
@@ -921,7 +989,6 @@ final class ShelfController: NSObject {
     private func relayout(animated: Bool, prepared: CGSize? = nil, moveHost: Bool = true) -> CGFloat {
         guard model.open, !closing, screen != nil else { return 0 }
         ready = nil
-        endEntrance()
         // Only settings changes get here. Search keeps the frame the shelf opened with.
         let cs: CGSize
         if let prepared {
@@ -935,6 +1002,11 @@ final class ShelfController: NSObject {
             guard cs != model.contentSize else { return 0 }
             model.contentSize = cs
         }
+        return reshape(to: cs, moveHost: moveHost)
+    }
+
+    /// Springs the outline (and the window, if it has to grow) from where it is now to a new content size.
+    private func reshape(to cs: CGSize, moveHost: Bool = true) -> CGFloat {
         bodyW = cs.width
         bodyBottom = model.glass ? neckH + cs.height : cs.height
         // Where the outline is now; it springs from there.
@@ -1236,7 +1308,8 @@ final class ShelfController: NSObject {
     }
 
     private func hideWindow() {
-        endEntrance()
+        window.mayTakeKeyboard = false
+        dropCover()
         if expKeepOrdered {
             window.alphaValue = 0
             window.ignoresMouseEvents = true
@@ -1646,10 +1719,9 @@ final class ShelfController: NSObject {
             self.close(animated: true)
         }
         // Right-click on an item: its action card, instead of the system's menu.
-        rightMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel]) { [weak self] e in
+        rightMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { [weak self] e in
             guard let self, e.window === self.window else { return e }
-            self.endEntrance()   // invisible items aren't clickable
-            guard e.type == .rightMouseDown else { return e }
+            self.goLive(at: true)
             let p = self.host.convert(e.locationInWindow, from: nil)
             let y = self.host.isFlipped ? p.y : self.host.bounds.height - p.y
             guard let id = self.item(at: CGPoint(x: p.x, y: y))
@@ -1682,7 +1754,7 @@ final class ShelfController: NSObject {
         let belowNotch = p.y < (screen?.frame.maxY ?? 0) - model.topInset
         if inside && belowNotch && !window.isKeyWindow && !keyRefused {
             keyAskedAt = Date()
-            window.makeKey()
+            window.takeKeyboard()
         }
         guard Settings.shared.closeOnMouseExit else { return }
         if inside { outsideSince = nil; return }
@@ -1691,7 +1763,7 @@ final class ShelfController: NSObject {
     }
 
     private func handleKey(_ e: NSEvent) -> Bool {
-        endEntrance()
+        goLive(at: true)
         if e.modifierFlags.contains(.command) {
             if e.charactersIgnoringModifiers == "," { model.onSettings?(); return true }
             if e.charactersIgnoringModifiers == "1" { switchLayout(to: .grid); return true }

@@ -56,7 +56,8 @@ enum DemoContent {
     static var count: Int { Int(ProcessInfo.processInfo.environment["AM_DEMO_COUNT"] ?? "") ?? catalog.count }
 
     static func items() -> [MenuExtra] {
-        (0..<count).map { i in
+        // AM_DEMO_CHANGED (tests): one item has quit since the last look at the shelf.
+        (0..<count).filter { $0 != 1 || ProcessInfo.processInfo.environment["AM_DEMO_CHANGED"] == nil }.map { i in
             let entry = catalog[i % catalog.count], round = i / catalog.count
             return MenuExtra(pid: pid_t(-1 - i), appName: round == 0 ? entry.0 : "\(entry.0) \(round + 1)", bundleID: "demo.\(i)", app: nil,
                       element: AXUIElementCreateApplication(0), index: i, title: "", detail: "",
@@ -76,8 +77,8 @@ enum DemoContent {
     nonisolated(unsafe) private static var drawn: [String: IconImage] = [:]
     static func icons(for items: [MenuExtra]) -> [String: IconImage] {
         if drawn.count == items.count { return drawn }
-        drawn = Dictionary(uniqueKeysWithValues: items.enumerated().map { i, item in
-            let entry = catalog[i % catalog.count]
+        drawn = Dictionary(uniqueKeysWithValues: items.map { item in
+            let entry = catalog[item.index % catalog.count]
             return (item.id, IconImage(image: entry.1(), mono: entry.3))
         })
         return drawn

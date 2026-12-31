@@ -3,6 +3,7 @@
 Tests/fixture
 Tests/openjudge
 Tests/notchjudge
+Tests/film
 __pycache__/
 
 # Generated at build time from Tools/strings.py

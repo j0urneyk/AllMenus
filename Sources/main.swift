@@ -21,7 +21,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         shelf.onSettings = { SettingsWindow.shared.show() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in Notches.update() }
-        if PanelLink.active { return }   // under way already, see startPanel
+        if PanelLink.active {   // under way already, see startPanel
+            DispatchQueue.main.async { [shelf] in NSApp.setActivationPolicy(.accessory); shelf.launched() }
+            return
+        }
 
         // From here on: run directly, for tests and tools (no agent, so neither the notch nor the shortcut opens anything).
         Notches.update()
@@ -293,8 +296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "l":
                 if !Settings.shared.onboardingDone || !Permissions.accessibility { OnboardingWindow.shared.show() }
                 if !DemoContent.enabled { ItemsCache.shared.prefetch(for: ItemsCache.displayUnderPointer(), maxAge: 5) {
-                    IconCache.shared.refresh(ItemsCache.shared.items(for: ItemsCache.displayUnderPointer(), maxAge: 30)) { _ in }
-                } }
+                    IconCache.shared.refresh(ItemsCache.shared.items(for: ItemsCache.displayUnderPointer(), maxAge: 30)) { _ in shelf.rememberSoon() }
+                } } else { shelf.rememberSoon() }
                 link.tell("p")   // the preferences may just have been moved over from the app's previous name
             case "d": Notches.update()
             default: break
@@ -335,6 +338,7 @@ func startMark(_ what: String) {
 let args = CommandLine.arguments
 if PanelLink.active {
     startMark("main")
+    LastLook.preload()
     // AppKit takes about 45 ms to start, on this thread. Meanwhile, on others: what the first layout needs from disk (the
     // system font, the symbols) and the menu bar items.
     DispatchQueue.global(qos: .userInteractive).async {
@@ -802,6 +806,8 @@ let app = NSApplication.shared
 if PanelLink.active { startMark("AppKit") }
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
+// AppKit makes an app that isn't started by LaunchServices, as the panel isn't, the front app when it has finished launching:
+// every start of the panel took the keyboard from the app being typed in. An app that can't be in front isn't put there.
+app.setActivationPolicy(PanelLink.active ? .prohibited : .accessory)
 if PanelLink.active { delegate.startPanel() }
 app.run()

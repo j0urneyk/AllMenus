@@ -45,8 +45,6 @@ final class ShelfModel: ObservableObject {
     /// Height covered by the notch / menu bar; content starts below it.
     @Published var topInset: CGFloat = 32
     @Published var glass = false
-    /// False while pictures of the items play their entrance (see ShelfController.playEntrance).
-    @Published var revealed = true
     /// The shelf has the keyboard (its window is key): the search box shows a blinking caret.
     @Published var searchFocused = false
     /// Last keystroke: the caret stays solid while typing and blinks from here on, like a text field.
@@ -397,7 +395,6 @@ struct ShelfContent: View {
                         VStack(spacing: 2) {
                             ForEach(s.items) { item in
                                 ListRow(model: model,
-                                        revealed: model.revealed,
                                         item: item,
                                         icon: icon(item),
                                         pinned: settings.pinnedKeys.contains(item.cacheKey),
@@ -415,7 +412,6 @@ struct ShelfContent: View {
                         ForEach(s.items) { item in
                             TileView(model: model,
                                      dimmed: model.isDimmed(item),
-                                     revealed: model.revealed,
                                      item: item,
                                      icon: icon(item),
                                      showLabel: settings.showLabels,
@@ -674,7 +670,6 @@ struct SelectionHighlight: View {
 /// One row of the list layout: icon, name, owning app, hidden/pinned badges.
 struct ListRow: View {
     let model: ShelfModel
-    let revealed: Bool
     let item: MenuExtra
     let icon: IconImage?
     let pinned: Bool
@@ -724,7 +719,6 @@ struct ListRow: View {
         .frame(width: 420, height: 38)
         // No hover tint of its own: the selection highlight follows the pointer (two highlights would chase each other).
         .contentShape(RoundedRectangle(cornerRadius: 10))
-        .opacity(revealed ? 1 : 0)
         // The icon column's frame.
         .modifier(Tracked(model: model, id: item.id, space: "shelfScroll", part: { [h = IconView.fit(leadingIcon?.image.size, maxWidth: 28).1] f in
             CGRect(x: f.minX + 10, y: f.midY - h / 2, width: 34, height: h)
@@ -765,7 +759,6 @@ struct KeyHint: View {
 struct TileView: View {
     let model: ShelfModel
     let dimmed: Bool
-    let revealed: Bool
     let item: MenuExtra
     let icon: IconImage?
     let showLabel: Bool
@@ -801,7 +794,6 @@ struct TileView: View {
         .opacity(dimmed ? 0.22 : 1)
         .animation(motion ? .easeOut(duration: 0.16) : nil, value: dimmed)
         .allowsHitTesting(!dimmed)
-        .opacity(revealed ? 1 : 0)
         .animation(motion ? .spring(response: 0.22, dampingFraction: 0.65) : nil, value: hover)
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .modifier(Tracked(model: model, id: item.id, space: "shelfScroll"))

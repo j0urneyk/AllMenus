@@ -51,13 +51,6 @@ final class PanelLink {
         }
     }
 
-    /// The agent has sent something that hasn't been read yet.
-    var pending: Bool {
-        guard Self.active else { return false }
-        var p = pollfd(fd: Self.fd, events: Int16(POLLIN), revents: 0)
-        return poll(&p, 1, 0) > 0
-    }
-
     func tell(_ line: String) {
         guard Self.active else { return }
         let bytes = Array((line + "\n").utf8)

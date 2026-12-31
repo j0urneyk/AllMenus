@@ -30,6 +30,28 @@ AM="./All Menus.app/Contents/MacOS/AllMenus"
 | `"$AM" --language-test <folder>` | Switches the language while windows stay open: the text changes, the choice is stored where macOS expects it, and "Same as macOS" removes it again |
 | `python3 Tools/check_l10n.py` | Translations complete, format specifiers matching, no Korean outside the Korean-language feature |
 
+## When the list can be read: `Tests/film`
+```bash
+swiftc -O -swift-version 5 Tests/film.swift -o Tests/film
+Tests/film "All Menus.app" 3 16             # three openings with 16 items, the panel program running
+Tests/film "All Menus.app" 3 16 cold        # … and not running
+```
+Films the shelf at up to 120 fps while it opens (ScreenCaptureKit) and has macOS's text recognition read every frame: the time that counts is when each line of the final picture can be read, from the pointer reaching the notch, hover delay included. It also counts frames in which a line that could be read is gone again. The shelf is drawn past the edge of the display, so nothing shows.
+
+MacBook with an M5, 120 Hz, 2026-12-31, 16 demo items as a list; medians:
+
+| | First line | All lines |
+|---|---|---|
+| 0.3.0 | 353 ms | 617 ms |
+| 0.4.1 | 1,077 ms | 1,077 ms; panel not running 1,130 ms |
+| 0.4.2 | 135 ms | 188 ms; panel not running 187 ms |
+
+## Who has the keyboard: `Tests/keyboard.py`
+```bash
+python3 Tests/keyboard.py                   # don't type while it runs
+```
+Starts and opens the panel in every way there is and reads in the window server's log whether All Menus became the front app or took the keyboard over it. Only the shortcut may, and has to: that case shows that the judge can see it.
+
 ## Memory, CPU and opening time
 The parts of `openjudge` and `notchjudge` that matter know nothing about the app's insides, so any two versions can be compared:
 ```bash
@@ -105,7 +127,7 @@ MacBook display (120 Hz), 2026-11-18; ceiling of the method about 108–111 fps:
 | Icon flight | 108–109 fps | 111–113 fps |
 | Main thread blocked when opening | 47–95 ms | 11–21 ms |
 
-Shadows, shelf content, window creation and the morph itself were ruled out first, one at a time (`AM_NOSHADOW`, `AM_NOCONTENT`, `AM_KEEPORDERED`, `AM_SIMPLEMORPH`). The cause was reading the menu bar items on the main thread; see [how-it-works.md](how-it-works.md).
+Shadows, shelf content, window creation and the morph itself were ruled out first, one at a time (`AM_NOSHADOW`, `AM_NOCONTENT`, `AM_KEEPORDERED`, and a single-stage morph). The cause was reading the menu bar items on the main thread; see [how-it-works.md](how-it-works.md).
 
 ## Selection following the pointer: `--hover-bench`
 ```bash

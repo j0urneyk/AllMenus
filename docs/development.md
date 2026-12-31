@@ -41,6 +41,7 @@ This creates a self-signed **"All Menus Local Signing"** certificate (valid for 
 | `Sources/FlyTo.swift` | The flight of a picked icon to the menu bar or into the notch |
 | `Agent/main.c` | The program that is always running: notch hover and click, global shortcut, starting the panel |
 | `Sources/PanelLink.swift` | The panel's side of the socket to it, and when the panel quits |
+| `Sources/LastLook.swift` | The picture of the last shelf, shown while the real one is being made |
 | `Sources/SessionMemory.swift` | What was learned about items and has to outlive the panel process |
 | `Sources/Triggers.swift` | Where the notch is |
 | `Sources/Settings.swift` | Preferences, shortcut model, Korean composition and search |
@@ -49,7 +50,7 @@ This creates a self-signed **"All Menus Local Signing"** certificate (valid for 
 | `Sources/DemoContent.swift`, `Sources/DemoRecorder.swift` | Made-up items and the GIF recorder for documentation |
 | `Sources/SelfTest.swift`, `Sources/BuiltinSuite.swift`, `Sources/FrameMeter.swift`, `Sources/HoverBench.swift`, `Sources/LayoutBench.swift`, `Sources/ScrollBench.swift` | Verification tools (see [testing.md](testing.md)) |
 | `Tests/fixture.swift` | Test app that adds status items of known shape, or overfills the menu bar |
-| `Tests/openjudge.c`, `Tests/notchjudge.c` | Measure the opening and the notch from outside the app |
+| `Tests/film.swift`, `Tests/keyboard.py`, `Tests/openjudge.c`, `Tests/notchjudge.c` | Judge from outside the app when the list can be read, who has the keyboard, the opening and the notch |
 | `Tools/` | Icon generator, translations, localization checker, signing-certificate script |
 
 ## Localization
@@ -80,7 +81,10 @@ Images in `docs/images` are made from **demo items** (never the apps on the mach
 | `AM_NO_NOTCH=1` | The notch opens nothing, so a copy under test doesn't answer along with the installed app |
 | `AM_LINGER=<seconds>` | How long the panel stays with nothing to do (15) |
 | `AM_POLL=1` | Watch the notch without the window server's functions |
-| `AM_NOSHADOW`, `AM_NOCONTENT`, `AM_KEEPORDERED`, `AM_SIMPLEMORPH` | Experiments used to rule out causes of dropped frames (no shadow, no content, keep the window ordered in, single-stage morph) |
+| `AM_NOSHADOW`, `AM_NOCONTENT`, `AM_KEEPORDERED` | Experiments used to rule out causes of dropped frames (no shadow, no content, keep the window ordered in) |
+| `AM_OFFSTAGE=1` | The shelf is drawn past the edge of the display, for `Tests/film` and `Tests/keyboard.py` |
+| `AM_NO_LAST_LOOK=1`, `AM_KEEP_COVER=1` | Without the picture of the last shelf; keep it until the shelf opens |
+| `AM_DEMO_CHANGED=1` | One demo item less than at the last look |
 | `AM_CLICK_LOG=1` | Print how each item was opened |
 | `AM_PROBE_MS` | How long `--openprobe` keeps the shelf open |
 | `AM_RENDER_KEYS`, `AM_RENDER_FOCUS` | Search text and focused search box for `--render-notch` |
